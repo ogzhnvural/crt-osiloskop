@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CRT Osiloskop — Faz 4</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="oscilloscope-chassis" id="chassis" role="application" aria-label="CRT Görünümlü Tarayıcı Osiloskopu">
+    <!-- Decorative corner screws -->
+    <span class="screw screw-tl" aria-hidden="true"></span>
+    <span class="screw screw-tr" aria-hidden="true"></span>
+    <span class="screw screw-bl" aria-hidden="true"></span>
+    <span class="screw screw-br" aria-hidden="true"></span>
+
+    <!-- Top Instrument Bar -->
+    <header class="top-bar">
+      <div class="brand-group">
+        <div class="brand-badge">TEK-WEB 465</div>
+        <div class="brand-subtitle">FAZ 4</div>
+      </div>
+
+      <div class="telemetry-strip" aria-label="Canlı Ölçüm Özeti">
+        <div class="telemetry-item">
+          <span class="telemetry-label">KAYNAK</span>
+          <span class="telemetry-value" id="tel-source">OSİLATÖR</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">MOD</span>
+          <span class="telemetry-value" id="tel-mode">Y-T</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">KANAL</span>
+          <span class="telemetry-value" id="tel-channel">CH1</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">DALGA</span>
+          <span class="telemetry-value" id="tel-wave">SİNÜS</span>
+        </div>
+        <div class="telemetry-item telemetry-item-freq">
+          <span class="telemetry-label">FREKANS</span>
+          <span class="telemetry-value" id="tel-freq">--</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">ZAMAN</span>
+          <span class="telemetry-value" id="tel-time">1.0 ms/div</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">GENLİK</span>
+          <span class="telemetry-value" id="tel-volts">0.50 V/div</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">ÖRNEK</span>
+          <span class="telemetry-value" id="tel-rate">-- kHz</span>
+        </div>
+      </div>
+
+      <div class="lab-tools" role="group" aria-label="Laboratuvar Araçları">
+        <button type="button" id="btn-hold" class="btn-lab" title="Ekranı Dondur [Space]" aria-pressed="false">
+          <span class="btn-lab-dot" aria-hidden="true"></span>
+          <span>HOLD</span>
+        </button>
+        <button type="button" id="btn-snapshot" class="btn-lab" title="CRT Ekranını PNG Kaydet">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2 5h2.5l1.2-2h4.6l1.2 2H14v8H2z" />
+            <circle cx="8" cy="9" r="2.4" />
+          </svg>
+          <span>PNG</span>
+        </button>
+        <button type="button" id="btn-pure-crt" class="btn-lab" title="Saf CRT / Tam Ekran Modu [F]" aria-pressed="false">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />
+          </svg>
+          <span>TAM</span>
+        </button>
+      </div>
+
+      <div class="status-leds" aria-label="Durum Göstergeleri">
+        <div class="led-group">
+          <span class="led" id="led-power" aria-hidden="true"></span>
+          <span class="led-label">GÜÇ</span>
+        </div>
+        <div class="led-group">
+          <span class="led" id="led-signal" aria-hidden="true"></span>
+          <span class="led-label">SIG</span>
+        </div>
+        <div class="led-group">
+          <span class="led" id="led-clip" aria-hidden="true"></span>
+          <span class="led-label">CLIP</span>
+        </div>
+        <div class="led-group">
+          <span class="led" id="led-trigger" aria-hidden="true"></span>
+          <span class="led-label">TRIG</span>
+        </div>
+        <div class="led-group">
+          <span class="led" id="led-audio" aria-hidden="true"></span>
+          <span class="led-label">SES</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Panel Body -->
+    <main class="panel-body">
+      <!-- Left/Center CRT Display Section -->
+      <section class="crt-section" id="crt-section" aria-label="CRT Ekranı">
+        <div class="crt-bezel">
+          <span class="bezel-mark bezel-mark-top" id="bezel-mark-top">10 &times; 8 DIV GRATICULE &bull; P31 DUAL-TRACE PHOSPHOR</span>
+          <div class="crt-viewport" id="crt-viewport">
+            <canvas id="crt-phosphor" aria-label="Osiloskop dalga formu çizim alanı"></canvas>
+            <canvas id="crt-overlay" aria-hidden="true"></canvas>
+            <div class="crt-scanlines" aria-hidden="true"></div>
+            <div class="crt-vignette" aria-hidden="true"></div>
+            <div class="crt-hud" id="crt-hud" aria-hidden="true">
+              <div class="hud-row hud-top">
+                <span id="hud-ch1">CH1: 0.50 V/div &bull; GAIN 1.00x</span>
+                <span id="hud-freq">SRC: OSİLATÖR &bull; 440 Hz (SİNÜS)</span>
+              </div>
+              <div class="hud-row hud-bottom">
+                <span id="hud-time">ZAMAN: 1.0 ms/div</span>
+                <span id="hud-trig">TRIG (CH1) ↗: +0.00 V</span>
+              </div>
+            </div>
+            <div class="crt-hold-badge hidden" id="crt-hold-badge" aria-live="polite">HOLD</div>
+            <div class="crt-drop-overlay hidden" id="crt-drop-overlay" aria-hidden="true">
+              <div class="drop-title">Ses Dosyasını Bırakın</div>
+              <div class="drop-sub">(.wav, .flac, .mp3)</div>
+            </div>
+            <div class="crt-standby" id="crt-standby-msg">
+              <div class="standby-title">GÜÇ KAPALI</div>
+              <div class="standby-sub">BAŞLATMAK İÇİN GÜÇ DÜĞMESİNE BASIN</div>
+            </div>
+          </div>
+          <span class="bezel-mark bezel-mark-bottom">INTERACTIVE LATENCY &bull; ADDITIVE X-Y PHOSPHOR &bull; SCHMITT TRIGGER</span>
+        </div>
+
+        <!-- Hover corner button to exit Pure CRT mode -->
+        <div class="pure-crt-exit-zone" id="pure-crt-exit-zone">
+          <button type="button" id="btn-exit-pure-crt" class="btn-exit-pure-crt">Paneli Göster [F]</button>
+        </div>
+      </section>
+
+      <!-- Right Control Panel -->
+      <aside class="control-panel" aria-label="Osiloskop Kontrol Paneli">
+        <!-- 1. Input Source Selector (TOP) -->
+        <section class="ctrl-module module-source">
+          <div class="module-header">
+            <span class="module-title">GİRİŞ KAYNAĞI</span>
+            <span class="module-code">SRC</span>
+          </div>
+          <div class="source-grid" role="group" aria-label="Ses kaynağı seçici">
+            <button type="button" class="source-btn active" data-source="oscillator" aria-pressed="true">
+              Test Osilatörü
+            </button>
+            <button type="button" class="source-btn" data-source="mic" aria-pressed="false">
+              Mikrofon (Ham)
+            </button>
+            <button type="button" class="source-btn" data-source="display" aria-pressed="false">
+              Sekme / PC Sesi
+            </button>
+            <button type="button" class="source-btn" data-source="file" aria-pressed="false">
+              Ses Dosyası
+            </button>
+          </div>
+
+          <!-- Conditional Microphone Device Selector -->
+          <div class="device-select-row hidden" id="mic-device-row">
+            <label for="ctrl-mic-device" class="sub-label">Ses Giriş Cihazı</label>
+            <div class="device-input-group">
+              <select id="ctrl-mic-device" aria-label="Mikrofon veya sanal ses kablosu seçin">
+                <option value="">Varsayılan Mikrofon</option>
+              </select>
+              <button type="button" id="btn-refresh-mics" class="btn-icon" title="Cihaz listesini yenile" aria-label="Ses giriş cihazlarını yenile">&#8635;</button>
+            </div>
+          </div>
+
+          <!-- Conditional Display Capture Button -->
+          <div class="display-capture-row hidden" id="display-capture-row">
+            <button type="button" id="btn-reselect-display" class="btn-secondary">
+              Sekme / Ekran Seç
+            </button>
+          </div>
+
+          <!-- Conditional Local Audio File Player -->
+          <div class="file-player-row hidden" id="file-player-row">
+            <input type="file" id="input-audio-file" accept=".wav,.flac,.mp3,.ogg,.m4a,audio/*" hidden>
+            <button type="button" id="btn-pick-file" class="btn-secondary">
+              Dosya Seç (.wav, .flac, .mp3)
+            </button>
+            <div class="file-name" id="file-name-display" title="Ses dosyası seçilmedi">
+              Dosya seçilmedi veya CRT üzerine bırakın
+            </div>
+            <div class="file-transport">
+              <button type="button" id="btn-file-play" class="btn-file-play" disabled>
+                &#9654; Oynat
+              </button>
+              <input type="range" id="ctrl-file-seek" min="0" max="1000" step="1" value="0" aria-label="Ses dosyası konumu" disabled>
+              <span class="file-time" id="val-file-time">00:00 / 00:00</span>
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-label-row">
+                <label for="ctrl-file-vol">Çalma Sesi</label>
+                <span class="ctrl-value" id="val-file-vol">%65</span>
+              </div>
+              <input type="range" id="ctrl-file-vol" min="0" max="100" step="1" value="65">
+            </div>
+          </div>
+
+          <!-- Inline Source Alert / Warning Banner -->
+          <div class="source-alert hidden" id="source-alert" role="alert" aria-live="polite"></div>
+        </section>
+
+        <!-- 2. Display Mode Selector -->
+        <section class="ctrl-module module-mode">
+          <div class="module-header">
+            <span class="module-title">EKRAN MODU</span>
+            <span class="module-code">MODE</span>
+          </div>
+          <div class="mode-grid" role="group" aria-label="Ekran modu seçici">
+            <button type="button" class="mode-btn active" data-mode="yt" aria-pressed="true">Y-T</button>
+            <button type="button" class="mode-btn" data-mode="xy" aria-pressed="false">X-Y</button>
+            <button type="button" class="mode-btn" data-mode="fft" aria-pressed="false">FFT</button>
+            <button type="button" class="mode-btn" data-mode="split" aria-pressed="false">SPLIT</button>
+          </div>
+        </section>
+
+        <!-- 3. Power & Audio Monitor -->
+        <section class="ctrl-module module-power">
+          <div class="module-header">
+            <span class="module-title">GÜÇ &amp; SES MONİTÖRÜ</span>
+            <span class="module-code">PWR</span>
+          </div>
+          <div class="power-row">
+            <button type="button" id="btn-power" class="btn-power" aria-pressed="false">
+              <span class="btn-power-led" aria-hidden="true"></span>
+              <span class="btn-power-text" id="btn-power-text">GÜÇ / BAŞLAT</span>
+            </button>
+          </div>
+          <label class="audio-switch-row" id="audio-switch-row" for="toggle-audio">
+            <span class="audio-switch-info">
+              <span class="audio-switch-label">Sesi Dinle (Kısık)</span>
+              <span class="audio-switch-note" id="audio-switch-note">Güvenli %5 kazanç &bull; Varsayılan kapalı</span>
+            </span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="toggle-audio">
+              <span class="toggle-track" aria-hidden="true">
+                <span class="toggle-thumb"></span>
+              </span>
+            </span>
+          </label>
+        </section>
+
+        <!-- 4. Contextual X-Y Projection Module -->
+        <section class="ctrl-module module-xy hidden" id="module-xy">
+          <div class="module-header">
+            <span class="module-title">X-Y PROJEKSİYON</span>
+            <span class="module-code">X-Y</span>
+          </div>
+          <div class="sub-label">Çizim Tipi</div>
+          <div class="xy-type-grid" role="group" aria-label="X-Y çizim tipi">
+            <button type="button" class="xy-style-btn active" data-xy-style="line" aria-pressed="true">
+              Işın (Çizgi)
+            </button>
+            <button type="button" class="xy-style-btn" data-xy-style="dots" aria-pressed="false">
+              Nokta (Fosfor)
+            </button>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label-row">
+              <label for="ctrl-xy-window">X-Y Pencere (Pozlama)</label>
+              <span class="ctrl-value" id="val-xy-window">800 örn (~18 ms)</span>
+            </div>
+            <input type="range" id="ctrl-xy-window" min="512" max="4096" step="32" value="800">
+            <div class="range-scale"><span>512</span><span>800</span><span>4096</span></div>
+          </div>
+          <label class="mini-switch-row" for="toggle-xy-smooth">
+            <span class="audio-switch-info">
+              <span class="audio-switch-label">Analog Yumuşatma</span>
+              <span class="audio-switch-note">Catmull-Rom 4x &bull; DAC filtresi</span>
+            </span>
+            <span class="toggle-switch toggle-green">
+              <input type="checkbox" id="toggle-xy-smooth" checked>
+              <span class="toggle-track" aria-hidden="true">
+                <span class="toggle-thumb"></span>
+              </span>
+            </span>
+          </label>
+        </section>
+
+        <!-- 5. Contextual FFT Spectrum Analyzer Module -->
+        <section class="ctrl-module module-fft hidden" id="module-fft">
+          <div class="module-header">
+            <span class="module-title">SPEKTRUM ANALİZÖRÜ</span>
+            <span class="module-code">FFT</span>
+          </div>
+          <label class="mini-switch-row" for="toggle-peak-hold">
+            <span class="audio-switch-info">
+              <span class="audio-switch-label">Peak Hold (Tepe Tutucu)</span>
+              <span class="audio-switch-note">Yavaş sönümlenen maksimum eğrisi</span>
+            </span>
+            <span class="toggle-switch toggle-green">
+              <input type="checkbox" id="toggle-peak-hold" checked>
+              <span class="toggle-track" aria-hidden="true">
+                <span class="toggle-thumb"></span>
+              </span>
+            </span>
+          </label>
+          <div class="ctrl-row">
+            <div class="ctrl-label-row">
+              <label for="ctrl-fft-smooth">FFT Smoothing</label>
+              <span class="ctrl-value" id="val-fft-smooth">0.75</span>
+            </div>
+            <input type="range" id="ctrl-fft-smooth" min="0" max="0.95" step="0.01" value="0.75">
+            <div class="range-scale"><span>0.00</span><span>0.50</span><span>0.95</span></div>
+          </div>
+        </section>
+
+        <!-- 6. Stereo Channel View & Pre-Amp Gain -->
+        <section class="ctrl-module module-preamp">
+          <div class="module-header">
+            <span class="module-title">KANAL &amp; ÖN YÜKSELTEÇ</span>
+            <span class="module-code">PRE-AMP</span>
+          </div>
+          <div class="channel-grid" id="channel-grid" role="group" aria-label="Kanal görünümü seçici">
+            <button type="button" class="channel-btn active" data-channel="ch1" aria-pressed="true">
+              CH1 (Sol)
+            </button>
+            <button type="button" class="channel-btn" data-channel="ch2" aria-pressed="false">
+              CH2 (Sağ)
+            </button>
+            <button type="button" class="channel-btn" data-channel="dual" aria-pressed="false">
+              DUAL (CH1+CH2)
+            </button>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label-row">
+              <label for="ctrl-gain">Input Gain (Kazanç)</label>
+              <div class="trigger-value-wrap">
+                <span class="ctrl-value" id="val-gain">1.00x</span>
+                <button type="button" id="btn-gain-unity" class="btn-mini" title="Giriş kazancını 1.00x yap">1x</button>
+              </div>
+            </div>
+            <input type="range" id="ctrl-gain" min="0" max="100" step="1" value="50">
+            <div class="range-scale"><span>0.1x</span><span>1.0x</span><span>10x</span></div>
+          </div>
+        </section>
+
+        <!-- 7. Internal Test Signal + Stereo Lissajous Test -->
+        <section class="ctrl-module module-signal" id="module-signal">
+          <div class="module-header">
+            <span class="module-title">DAHİLİ TEST SİNYALİ</span>
+            <span class="module-code">GEN</span>
+          </div>
+          <div class="wave-grid" role="group" aria-label="Dalga tipi seçici">
+            <button type="button" class="wave-btn active" data-wave="sine" aria-pressed="true">
+              <svg viewBox="0 0 36 16" aria-hidden="true">
+                <path d="M1,8 C5,1 9,1 13,8 C17,15 21,15 25,8 C29,1 32,1 35,8" />
+              </svg>
+              <span>Sinüs</span>
+            </button>
+            <button type="button" class="wave-btn" data-wave="square" aria-pressed="false">
+              <svg viewBox="0 0 36 16" aria-hidden="true">
+                <path d="M1,12 L1,4 L10,4 L10,12 L19,12 L19,4 L28,4 L28,12 L35,12" />
+              </svg>
+              <span>Kare</span>
+            </button>
+            <button type="button" class="wave-btn" data-wave="sawtooth" aria-pressed="false">
+              <svg viewBox="0 0 36 16" aria-hidden="true">
+                <path d="M1,12 L12,4 L12,12 L23,4 L23,12 L34,4 L34,12" />
+              </svg>
+              <span>Testere</span>
+            </button>
+            <button type="button" class="wave-btn" data-wave="triangle" aria-pressed="false">
+              <svg viewBox="0 0 36 16" aria-hidden="true">
+                <path d="M1,8 L6,3 L14,13 L22,3 L30,13 L35,8" />
+              </svg>
+              <span>Üçgen</span>
+            </button>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label-row">
+              <label for="ctrl-freq">Frekans</label>
+              <span class="ctrl-value" id="val-freq">440 Hz</span>
+            </div>
+            <input type="range" id="ctrl-freq" min="50" max="2000" step="1" value="440">
+            <div class="range-scale"><span>50 Hz</span><span>1 kHz</span><span>2 kHz</span></div>
+          </div>
+
+          <!-- Stereo X-Y Lissajous Test Mode -->
+          <label class="mini-switch-row" for="toggle-stereo-xy">
+            <span class="audio-switch-info">
+              <span class="audio-switch-label">Stereo X-Y Testi</span>
+              <span class="audio-switch-note">İki osilatör &bull; Otomatik faz kayması</span>
+            </span>
+            <span class="toggle-switch toggle-green">
+              <input type="checkbox" id="toggle-stereo-xy">
+              <span class="toggle-track" aria-hidden="true">
+                <span class="toggle-thumb"></span>
+              </span>
+            </span>
+          </label>
+          <div class="ratio-row hidden" id="stereo-ratio-row">
+            <div class="sub-label">X:Y Frekans Oranı</div>
+            <div class="ratio-grid" role="group" aria-label="Lissajous frekans oranı seçici">
+              <button type="button" class="ratio-btn active" data-ratio="1:1" aria-pressed="true">1:1 Daire</button>
+              <button type="button" class="ratio-btn" data-ratio="1:2" aria-pressed="false">1:2 Sekiz</button>
+              <button type="button" class="ratio-btn" data-ratio="2:3" aria-pressed="false">2:3 Düğüm</button>
+              <button type="button" class="ratio-btn" data-ratio="3:4" aria-pressed="false">3:4 Kafes</button>
+              <button type="button" class="ratio-btn ratio-btn-wide" data-ratio="cube" aria-pressed="false">3B Küp (Saf Vektör)</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. Timebase & Vertical Scale -->
+        <section class="ctrl-module module-scale">
+          <div class="module-header">
+            <span class="module-title">ZAMAN &amp; GENLİK ÖLÇEĞİ</span>
+            <span class="module-code">SCALE</span>
+          </div>
+          <div class="ctrl-row" id="row-timebase">
+            <div class="ctrl-label-row">
+              <label for="ctrl-timebase">Time / Div</label>
+              <span class="ctrl-value" id="val-timebase">1.0 ms/div</span>
+            </div>
+            <input type="range" id="ctrl-timebase" min="0" max="5" step="1" value="3">
+            <div class="range-scale"><span>0.1 ms</span><span>1.0 ms</span><span>5.0 ms</span></div>
+          </div>
+          <div class="ctrl-row" id="row-volts">
+            <div class="ctrl-label-row">
+              <label for="ctrl-volts">Volts / Div</label>
+              <span class="ctrl-value" id="val-volts">0.50 V/div</span>
+            </div>
+            <input type="range" id="ctrl-volts" min="0" max="5" step="1" value="3">
+            <div class="range-scale"><span>0.1 V</span><span>0.5 V</span><span>2.0 V</span></div>
+          </div>
+        </section>
+
+        <!-- 9. Rising-Edge Trigger (Schmitt Hysteresis) -->
+        <section class="ctrl-module module-trigger" id="module-trigger">
+          <div class="module-header">
+            <span class="module-title">TETİKLEME (SCHMITT ↗)</span>
+            <span class="trigger-badge standby" id="trigger-mode-badge">BEKLEME</span>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label-row">
+              <label for="ctrl-trigger">Trigger Level</label>
+              <div class="trigger-value-wrap">
+                <span class="ctrl-value value-amber" id="val-trigger">+0.00 V</span>
+                <button type="button" id="btn-trigger-zero" class="btn-mini" title="Tetikleme seviyesini 0V yap">0V</button>
+              </div>
+            </div>
+            <input type="range" id="ctrl-trigger" class="slider-amber" min="-1.5" max="1.5" step="0.01" value="0">
+            <div class="range-scale"><span>-1.5 V</span><span>0.0 V</span><span>+1.5 V</span></div>
+          </div>
+        </section>
+
+        <!-- 10. CRT Physics -->
+        <section class="ctrl-module module-crt">
+          <div class="module-header">
+            <span class="module-title">CRT EKRAN FİZİĞİ</span>
+            <span class="module-code">CRT</span>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label-row">
+              <label for="ctrl-persistence">Persistence (Fosfor)</label>
+              <span class="ctrl-value" id="val-persistence">%60 &bull; Orta</span>
+            </div>
+            <input type="range" id="ctrl-persistence" min="0" max="100" step="1" value="60">
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label-row">
+              <label for="ctrl-intensity">Intensity (Parlaklık)</label>
+              <span class="ctrl-value" id="val-intensity">%75</span>
+            </div>
+            <input type="range" id="ctrl-intensity" min="10" max="100" step="1" value="75">
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+</body>
+</html>
