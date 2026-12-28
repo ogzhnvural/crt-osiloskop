@@ -6,18 +6,22 @@
      ============================================================ */
   const DIVS_X = 10;
   const DIVS_Y = 8;
-  const DUAL_OFFSET_DIV = 1.8;
-  const TIMEBASE_STEPS = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0]; // ms/div
-  const VOLTS_STEPS = [0.1, 0.2, 0.25, 0.5, 1.0, 2.0];   // V/div
+  const VOLTS_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10]; // V/div (1-2-5)
+  const TIMEBASE_STEPS = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]; // ms/div (1-2-5)
+  const ROLL_THRESHOLD_MS = 50;                          // >= 50 ms/div enters ROLL mode (20 ms stays Y-T)
+  const ROLL_RATE_HZ = 1000;                             // 1 ms (min, max) bins per second
+  const ROLL_SECONDS = 12;                               // 12-second circular buffer
+  const ROLL_CAPACITY = ROLL_RATE_HZ * ROLL_SECONDS;     // 12000 bins
   const MONITOR_GAIN_LEVEL = 0.05;                       // safe 5% gain
   const OSCILLATOR_NOMINAL_GAIN = 0.80;                  // 80% full-scale at 1.00x pre-amp
   const SCHMITT_HYSTERESIS_MAX = 0.025;                  // 2.5% full-scale Schmitt hysteresis band
   const SIGNAL_THRESHOLD = 0.008;
-  const CLIP_THRESHOLD = 0.95;
+  const CLIP_THRESHOLD = 0.98;                           // true pre-gain raw clipping threshold
   const PHOSPHOR_BG_SOLID = 'rgb(2, 12, 5)';
 
   // FFT & Tuner constants
-  const FFT_SIZE = 4096;
+  const FFT_SIZE = 16384;
+  const PREGAIN_FFT_SIZE = 512;
   const FFT_MIN_FREQ = 20;
   const FFT_MAX_FREQ = 20000;
   const FFT_MIN_DB = -100;
@@ -95,8 +99,11 @@
     xyAnalogSmooth: true,   // Catmull-Rom 4x oversampling
     peakHold: true,
     fftSmoothing: 0.75,
-    timebaseIndex: 3,       // 1.0 ms/div
-    voltsIndex: 3,          // 0.50 V/div
+    timebaseIndex: 5,       // 2 ms/div (1-2-5 default)
+    voltsIndex: 5,          // 500 mV/div (1-2-5 default)
+    vPosCh1: 0.0,           // -4.0 .. +4.0 div
+    vPosCh2: 0.0,           // -4.0 .. +4.0 div
+    hPos: 0.0,              // -5.0 .. +5.0 div
     triggerLevel: 0.0,
     persistence: 60,
     intensity: 75,
@@ -108,6 +115,7 @@
     signalHoldUntil: 0,
     clipHoldUntil: 0,
     triggerHighlightUntil: 0,
+    hPosHighlightUntil: 0,
     detectedFreq: null,     // { hz: number, note: string } | null
     sourceAlert: null,      // { type: 'warning'|'error'|'info', text: string } | null
 
@@ -130,6 +138,7 @@
     phosphorCanvas: document.getElementById('crt-phosphor'),
     overlayCanvas: document.getElementById('crt-overlay'),
     crtHud: document.getElementById('crt-hud'),
+    crtRollBadge: document.getElementById('crt-roll-badge'),
     crtHoldBadge: document.getElementById('crt-hold-badge'),
     crtDropOverlay: document.getElementById('crt-drop-overlay'),
     pureCrtExitZone: document.getElementById('pure-crt-exit-zone'),
@@ -188,6 +197,7 @@
     moduleSignal: document.getElementById('module-signal'),
     waveButtons: Array.from(document.querySelectorAll('.wave-btn')),
     ctrlFreq: document.getElementById('ctrl-freq'),
+    freqPresetButtons: Array.from(document.querySelectorAll('.btn-preset')),
     toggleStereoXy: document.getElementById('toggle-stereo-xy'),
     stereoRatioRow: document.getElementById('stereo-ratio-row'),
     ratioButtons: Array.from(document.querySelectorAll('.ratio-btn')),
@@ -196,6 +206,20 @@
     rowVolts: document.getElementById('row-volts'),
     ctrlTimebase: document.getElementById('ctrl-timebase'),
     ctrlVolts: document.getElementById('ctrl-volts'),
+
+    modulePosition: document.getElementById('module-position'),
+    rowVPosCh1: document.getElementById('row-vpos-ch1'),
+    rowVPosCh2: document.getElementById('row-vpos-ch2'),
+    rowHPos: document.getElementById('row-hpos'),
+    ctrlVPosCh1: document.getElementById('ctrl-vpos-ch1'),
+    ctrlVPosCh2: document.getElementById('ctrl-vpos-ch2'),
+    ctrlHPos: document.getElementById('ctrl-hpos'),
+    valVPosCh1: document.getElementById('val-vpos-ch1'),
+    valVPosCh2: document.getElementById('val-vpos-ch2'),
+    valHPos: document.getElementById('val-hpos'),
+    btnVPosCh1Zero: document.getElementById('btn-vpos-ch1-zero'),
+    btnVPosCh2Zero: document.getElementById('btn-vpos-ch2-zero'),
+    btnHPosZero: document.getElementById('btn-hpos-zero'),
 
     moduleTrigger: document.getElementById('module-trigger'),
     ctrlTrigger: document.getElementById('ctrl-trigger'),
@@ -248,17 +272,47 @@
     return g >= 9.995 ? '10.0x' : `${g.toFixed(2)}x`;
   }
 
+  function sliderToFreq(val) {
+    const raw = Math.pow(2000, Math.max(0, Math.min(1000, val)) / 1000);
+    return raw < 100 ? Math.round(raw * 10) / 10 : Math.round(raw);
+  }
+
+  function freqToSlider(hz) {
+    const clamped = Math.max(1, Math.min(2000, hz));
+    return Math.round(1000 * (Math.log(clamped) / Math.log(2000)));
+  }
+
+  function formatFreq(hz) {
+    return hz < 100 ? `${hz.toFixed(1)} Hz` : `${Math.round(hz)} Hz`;
+  }
+
   function formatTimebase(ms) {
-    return `${ms.toFixed(1)} ms/div`;
+    if (ms < 1) return `${Math.round(ms * 1000)} µs/div`;
+    if (ms < 1000) return `${ms} ms/div`;
+    return `${ms / 1000} s/div`;
   }
 
   function formatVolts(v) {
-    return `${v.toFixed(2)} V/div`;
+    if (v < 1) return `${Math.round(v * 1000)} mV/div`;
+    return `${v} V/div`;
+  }
+
+  function formatDivOffset(divVal) {
+    const rounded = Math.abs(divVal) < 0.005 ? 0 : divVal;
+    const sign = rounded >= 0 ? '+' : '';
+    return `${sign}${rounded.toFixed(1)} div`;
   }
 
   function formatTrigger(v) {
     const sign = v >= 0 ? '+' : '';
     return `${sign}${v.toFixed(2)} V`;
+  }
+
+  function isRollModeActive() {
+    return (
+      (state.displayMode === 'yt' || state.displayMode === 'split') &&
+      TIMEBASE_STEPS[state.timebaseIndex] >= ROLL_THRESHOLD_MS
+    );
   }
 
   function formatSeconds(sec) {
@@ -323,6 +377,8 @@
     const bufL = new Float32Array(FFT_SIZE);
     const bufR = new Float32Array(FFT_SIZE);
     const silentFreq = new Float32Array(FFT_SIZE / 2).fill(FFT_MIN_DB);
+    let lastRawPeakX = 0;
+    let lastRawPeakY = 0;
 
     function fillBuffers(nowSec, gain, targetWindow) {
       const ay = nowSec * 0.85;
@@ -335,6 +391,9 @@
       const sinX = Math.sin(ax);
       const cosZ = Math.cos(az);
       const sinZ = Math.sin(az);
+
+      let rawMaxX = 0;
+      let rawMaxY = 0;
 
       for (let i = 0; i < 8; i++) {
         const vx = VERTICES[i][0];
@@ -352,10 +411,16 @@
         const y3 = x1 * sinZ + y2 * cosZ;
 
         const persp = 2.2 / (3.4 - z2);
-        const scale = persp * 0.72 * gain;
-        projX[i] = x3 * scale;
-        projY[i] = y3 * scale;
+        const rx = x3 * persp * 0.72;
+        const ry = y3 * persp * 0.72;
+        if (Math.abs(rx) > rawMaxX) rawMaxX = Math.abs(rx);
+        if (Math.abs(ry) > rawMaxY) rawMaxY = Math.abs(ry);
+        projX[i] = rx * gain;
+        projY[i] = ry * gain;
       }
+
+      lastRawPeakX = rawMaxX;
+      lastRawPeakY = rawMaxY;
 
       const samplesPerEdge = Math.max(24, Math.floor(Math.min(targetWindow, 960) / TOTAL_EDGES));
       const cycleLen = samplesPerEdge * TOTAL_EDGES;
@@ -400,9 +465,115 @@
       return { left: silentFreq, right: silentFreq };
     }
 
+    function getRawPeaks() {
+      return { left: lastRawPeakX, right: lastRawPeakY };
+    }
+
     return {
       fillBuffers,
       getSilentFreq,
+      getRawPeaks,
+    };
+  })();
+
+  /* ============================================================
+     3c. 12-Second Circular ROLL Buffer (min/max envelope pairs)
+     ============================================================ */
+  const RollBuffer = (() => {
+    const minL = new Float32Array(ROLL_CAPACITY);
+    const maxL = new Float32Array(ROLL_CAPACITY);
+    const minR = new Float32Array(ROLL_CAPACITY);
+    const maxR = new Float32Array(ROLL_CAPACITY);
+    let writeIdx = 0;
+    let count = 0;
+    let lastAudioTimeSec = -1;
+    let rollMsAccumulator = 0;
+
+    function reset() {
+      writeIdx = 0;
+      count = 0;
+      lastAudioTimeSec = -1;
+      rollMsAccumulator = 0;
+      minL.fill(0);
+      maxL.fill(0);
+      minR.fill(0);
+      maxR.fill(0);
+    }
+
+    function resyncClock(audioTimeSec) {
+      lastAudioTimeSec = typeof audioTimeSec === 'number' ? audioTimeSec : -1;
+      rollMsAccumulator = 0;
+    }
+
+    function push(audioTimeSec, sampleRate, left, right) {
+      if (!left || !right || left.length === 0 || typeof audioTimeSec !== 'number') return;
+      if (lastAudioTimeSec < 0) {
+        lastAudioTimeSec = audioTimeSec;
+        rollMsAccumulator = 0;
+        return;
+      }
+
+      const rawDt = audioTimeSec - lastAudioTimeSec;
+      if (rawDt <= 0) return; // Audio hardware clock has not advanced yet
+
+      lastAudioTimeSec = audioTimeSec;
+      const dt = Math.min(0.1, rawDt); // Cap long pauses/first frame at 0.1 s
+      rollMsAccumulator += dt * 1000;
+
+      const wholeMs = Math.floor(rollMsAccumulator);
+      if (wholeMs <= 0) return;
+      rollMsAccumulator -= wholeMs; // Retain fractional remainder for zero drift
+
+      // Read exact trailing samples in chronological order (oldest -> newest)
+      const samplesPerMs = sampleRate / 1000;
+      const endSampleFloat = left.length - rollMsAccumulator * samplesPerMs;
+      const startSampleFloat = Math.max(0, endSampleFloat - wholeMs * samplesPerMs);
+
+      for (let m = 0; m < wholeMs; m++) {
+        const s0 = Math.max(0, Math.min(left.length - 1, Math.floor(startSampleFloat + m * samplesPerMs)));
+        const s1 = Math.max(s0 + 1, Math.min(left.length, Math.floor(startSampleFloat + (m + 1) * samplesPerMs)));
+        let loL = left[s0];
+        let hiL = loL;
+        let loR = right[s0];
+        let hiR = loR;
+        for (let i = s0 + 1; i < s1; i++) {
+          const vl = left[i];
+          const vr = right[i];
+          if (vl < loL) loL = vl;
+          if (vl > hiL) hiL = vl;
+          if (vr < loR) loR = vr;
+          if (vr > hiR) hiR = vr;
+        }
+        minL[writeIdx] = loL;
+        maxL[writeIdx] = hiL;
+        minR[writeIdx] = loR;
+        maxR[writeIdx] = hiR;
+        writeIdx = (writeIdx + 1) % ROLL_CAPACITY;
+        if (count < ROLL_CAPACITY) count += 1;
+      }
+    }
+
+    function getSnapshot() {
+      return { minL, maxL, minR, maxR, writeIdx, count };
+    }
+
+    function clone() {
+      return {
+        minL: new Float32Array(minL),
+        maxL: new Float32Array(maxL),
+        minR: new Float32Array(minR),
+        maxR: new Float32Array(maxR),
+        writeIdx,
+        count,
+      };
+    }
+
+    return {
+      reset,
+      resyncClock,
+      push,
+      getSnapshot,
+      clone,
     };
   })();
 
@@ -411,6 +582,13 @@
      ============================================================ */
   const AudioEngine = (() => {
     let ctx = null;
+    let inputBus = null;
+    let preGainSplitter = null;
+    let preGainAnalyserL = null;
+    let preGainAnalyserR = null;
+    let preGainBufL = null;
+    let preGainBufR = null;
+
     let preAmpGain = null;
     let splitter = null;
     let analyserL = null;
@@ -494,6 +672,28 @@
         ctx = new AudioCtx();
       }
 
+      // Unity stereo input bus feeds BOTH raw pre-gain CLIP meter AND pre-amp gain stage
+      inputBus = ctx.createGain();
+      inputBus.gain.value = 1.0;
+      inputBus.channelCount = 2;
+      inputBus.channelCountMode = 'explicit';
+      inputBus.channelInterpretation = 'speakers';
+
+      // Lightweight raw pre-gain CLIP metering branch (fftSize: 512)
+      preGainSplitter = ctx.createChannelSplitter(2);
+      preGainAnalyserL = ctx.createAnalyser();
+      preGainAnalyserR = ctx.createAnalyser();
+      preGainAnalyserL.fftSize = PREGAIN_FFT_SIZE;
+      preGainAnalyserL.smoothingTimeConstant = 0;
+      preGainAnalyserR.fftSize = PREGAIN_FFT_SIZE;
+      preGainAnalyserR.smoothingTimeConstant = 0;
+      preGainBufL = new Float32Array(PREGAIN_FFT_SIZE);
+      preGainBufR = new Float32Array(PREGAIN_FFT_SIZE);
+
+      inputBus.connect(preGainSplitter);
+      preGainSplitter.connect(preGainAnalyserL, 0);
+      preGainSplitter.connect(preGainAnalyserR, 1);
+
       preAmpGain = ctx.createGain();
       preAmpGain.gain.value = state.inputGain;
       preAmpGain.channelCount = 2;
@@ -518,6 +718,7 @@
       monitorGain.gain.value = 0;
 
       // Persistent analysis graph (NOT connected to destination)
+      inputBus.connect(preAmpGain);
       preAmpGain.connect(splitter);
       splitter.connect(analyserL, 0);
       splitter.connect(analyserR, 1);
@@ -604,7 +805,7 @@
       }
       if (!fileConnected) return;
       if (fileSourceNode) {
-        try { fileSourceNode.disconnect(preAmpGain); } catch (_) { /* ignore */ }
+        try { fileSourceNode.disconnect(inputBus); } catch (_) { /* ignore */ }
         try { fileSourceNode.disconnect(fileVolumeGain); } catch (_) { /* ignore */ }
       }
       if (fileVolumeGain) {
@@ -647,6 +848,8 @@
       hasActiveSource = false;
       vectorCubeActive = false;
 
+      if (preGainBufL) preGainBufL.fill(0);
+      if (preGainBufR) preGainBufR.fill(0);
       if (timeBufferL) timeBufferL.fill(0);
       if (timeBufferR) timeBufferR.fill(0);
       if (freqBufferL) freqBufferL.fill(FFT_MIN_DB);
@@ -703,7 +906,7 @@
         oscillatorY.connect(gainY);
         gainY.connect(stereoMerger, 0, 1);
 
-        stereoMerger.connect(preAmpGain);
+        stereoMerger.connect(inputBus);
         monitorTapNode = stereoMerger;
 
         oscillatorX.start();
@@ -717,7 +920,7 @@
         oscBaseGain.gain.value = OSCILLATOR_NOMINAL_GAIN;
 
         oscillator.connect(oscBaseGain);
-        oscBaseGain.connect(preAmpGain);
+        oscBaseGain.connect(inputBus);
         monitorTapNode = oscBaseGain;
 
         oscillator.start();
@@ -778,7 +981,7 @@
       activeStream = stream;
       mediaSourceNode = ctx.createMediaStreamSource(stream);
       // NEVER connect mediaSourceNode to ctx.destination
-      mediaSourceNode.connect(preAmpGain);
+      mediaSourceNode.connect(inputBus);
       hasActiveSource = true;
 
       const audioTrack = stream.getAudioTracks()[0];
@@ -853,7 +1056,7 @@
       activeStream = stream;
       mediaSourceNode = ctx.createMediaStreamSource(stream);
       // NEVER connect display audio to ctx.destination
-      mediaSourceNode.connect(preAmpGain);
+      mediaSourceNode.connect(inputBus);
       hasActiveSource = true;
 
       let endedHandled = false;
@@ -901,8 +1104,8 @@
         await ctx.resume();
       }
 
-      // Route stereo file simultaneously to analysis chain AND speaker output (0-latency sync)
-      fileSourceNode.connect(preAmpGain);
+      // Route stereo file simultaneously to inputBus (pre-gain CLIP + analysis) AND speaker output
+      fileSourceNode.connect(inputBus);
       fileSourceNode.connect(fileVolumeGain);
       fileVolumeGain.gain.setValueAtTime(state.fileVolume, ctx.currentTime);
       fileVolumeGain.connect(ctx.destination);
@@ -1036,8 +1239,33 @@
       return { left: freqBufferL, right: freqBufferR };
     }
 
+    function readPreGainPeaks() {
+      if (!hasActiveSource) return { left: 0, right: 0 };
+      if (vectorCubeActive) {
+        return VectorCubeGen.getRawPeaks();
+      }
+      if (!preGainAnalyserL || !preGainAnalyserR || !preGainBufL || !preGainBufR) {
+        return { left: 0, right: 0 };
+      }
+      preGainAnalyserL.getFloatTimeDomainData(preGainBufL);
+      preGainAnalyserR.getFloatTimeDomainData(preGainBufR);
+      let pL = 0;
+      let pR = 0;
+      for (let i = 0; i < preGainBufL.length; i++) {
+        const al = Math.abs(preGainBufL[i]);
+        const ar = Math.abs(preGainBufR[i]);
+        if (al > pL) pL = al;
+        if (ar > pR) pR = ar;
+      }
+      return { left: pL, right: pR };
+    }
+
     function getSampleRate() {
       return ctx ? ctx.sampleRate : 48000;
+    }
+
+    function getCurrentTime() {
+      return ctx && ctx.state === 'running' ? ctx.currentTime : null;
     }
 
     function isInitialized() {
@@ -1063,7 +1291,9 @@
       setStereoRatio,
       readTimeChannels,
       readFreqChannels,
+      readPreGainPeaks,
       getSampleRate,
+      getCurrentTime,
       isInitialized,
     };
   })();
@@ -1112,16 +1342,20 @@
   }
 
   /* ============================================================
-     6. Schmitt Trigger Rising-Edge Detection (Latest Window)
+     6. Schmitt Trigger Rising-Edge Detection (Pre/Post-Trigger H-Pos)
      ============================================================ */
-  function findLatestTriggerOffset(data, level, samplesToDisplay, signalPeak) {
-    const windowSamples = Math.ceil(samplesToDisplay);
-    const latestStart = Math.max(1, data.length - windowSamples - 2);
+  function findLatestTriggerOffset(data, level, samplesToDisplay, signalPeak, leftMargin, rightMargin) {
+    const fallbackStart = Math.max(0, data.length - Math.ceil(samplesToDisplay) - 2);
+    const lMargin = Math.max(1, Math.min(data.length - 2, leftMargin));
+    const rMargin = Math.max(2, Math.min(data.length - 1, rightMargin));
+    const latestTrig = Math.max(1, data.length - rMargin);
+    const earliestTrig = Math.max(1, Math.min(latestTrig, lMargin));
+
     // 2–3% hysteresis band scaled gently to signal amplitude for rock-steady locking
     const hyst = Math.min(SCHMITT_HYSTERESIS_MAX, Math.max(0.004, signalPeak * 0.03));
     const armThreshold = level - hyst;
 
-    for (let i = latestStart; i >= 1; i--) {
+    for (let i = latestTrig; i >= earliestTrig; i--) {
       const prev = data[i - 1];
       const curr = data[i];
       if (prev < level && curr >= level) {
@@ -1146,7 +1380,7 @@
     }
 
     // Auto Trigger (free-run) always displays the freshest trailing samples
-    return { triggered: false, offset: latestStart };
+    return { triggered: false, offset: fallbackStart };
   }
 
   /* ============================================================
@@ -1227,6 +1461,7 @@
      ============================================================ */
   const HISTORY_SIZE = 12;
   let frozenHistory = null;
+  let frozenRoll = null;
 
   const CRTRenderer = (() => {
     const pCanvas = dom.phosphorCanvas;
@@ -1446,74 +1681,120 @@
       oCtx.strokeRect(0.5, top + 0.5, width - 1, regionH - 1);
 
       const isDual = state.channelView === 'dual';
-      const ch1BaseY = isDual ? centerY - DUAL_OFFSET_DIV * divH : centerY;
-      const ch2BaseY = isDual ? centerY + DUAL_OFFSET_DIV * divH : centerY;
+      const showCh1 = state.channelView === 'ch1' || isDual;
+      const showCh2 = state.channelView === 'ch2' || isDual;
+      const ch1BaseY = centerY - state.vPosCh1 * divH;
+      const ch2BaseY = centerY - state.vPosCh2 * divH;
 
-      if (isDual) {
-        oCtx.font = '700 10px "Cascadia Mono", Consolas, monospace';
-        oCtx.textBaseline = 'middle';
-        oCtx.setLineDash([2, 6]);
+      // Subtle dashed 0V reference baselines for active channels
+      oCtx.setLineDash([2, 6]);
+      if (showCh1 && Math.abs(state.vPosCh1) > 0.05) {
         oCtx.strokeStyle = 'rgba(45, 255, 87, 0.16)';
         oCtx.beginPath();
         oCtx.moveTo(0, Math.floor(ch1BaseY) + 0.5);
         oCtx.lineTo(width, Math.floor(ch1BaseY) + 0.5);
         oCtx.stroke();
+      }
+      if (showCh2 && Math.abs(state.vPosCh2) > 0.05) {
         oCtx.strokeStyle = 'rgba(76, 247, 200, 0.16)';
         oCtx.beginPath();
         oCtx.moveTo(0, Math.floor(ch2BaseY) + 0.5);
         oCtx.lineTo(width, Math.floor(ch2BaseY) + 0.5);
         oCtx.stroke();
-        oCtx.setLineDash([]);
+      }
+      oCtx.setLineDash([]);
 
-        oCtx.fillStyle = 'rgba(45, 255, 87, 0.85)';
-        oCtx.fillText('CH1', width - 28, ch1BaseY - 9);
-        oCtx.fillStyle = 'rgba(76, 247, 200, 0.85)';
-        oCtx.fillText('CH2', width - 28, ch2BaseY - 9);
+      // Left-edge channel 0V ground reference arrows ("1▶" green, "2▶" turquoise)
+      oCtx.font = '700 10px "Cascadia Mono", Consolas, monospace';
+      oCtx.textBaseline = 'middle';
+      oCtx.textAlign = 'left';
+
+      const drawLeftMarker = (label, baseY, color) => {
+        const my = Math.max(top + 9, Math.min(top + regionH - 9, baseY));
+        oCtx.fillStyle = color;
+        oCtx.fillText(label, 3, my);
+        oCtx.beginPath();
+        oCtx.moveTo(12, my - 4);
+        oCtx.lineTo(19, my);
+        oCtx.lineTo(12, my + 4);
+        oCtx.closePath();
+        oCtx.fill();
+      };
+
+      if (showCh1) drawLeftMarker('1', ch1BaseY, 'rgba(45, 255, 87, 0.92)');
+      if (showCh2) drawLeftMarker('2', ch2BaseY, 'rgba(76, 247, 200, 0.92)');
+
+      // Top-edge H-Pos trigger horizontal position marker ("▼") when NOT in ROLL mode
+      const rollActive = isRollModeActive();
+      const hPosHighlighted = now < state.hPosHighlightUntil;
+      if (!rollActive) {
+        const trigX = Math.max(6, Math.min(width - 6, ((5.0 + state.hPos) / DIVS_X) * width));
+        if (hPosHighlighted) {
+          oCtx.strokeStyle = 'rgba(255, 200, 70, 0.35)';
+          oCtx.setLineDash([4, 4]);
+          oCtx.beginPath();
+          oCtx.moveTo(Math.floor(trigX) + 0.5, top + 8);
+          oCtx.lineTo(Math.floor(trigX) + 0.5, top + regionH);
+          oCtx.stroke();
+          oCtx.setLineDash([]);
+        }
+        oCtx.fillStyle = hPosHighlighted ? 'rgba(255, 212, 92, 0.98)' : 'rgba(255, 202, 74, 0.80)';
+        oCtx.beginPath();
+        oCtx.moveTo(trigX - 5, top + 1);
+        oCtx.lineTo(trigX + 5, top + 1);
+        oCtx.lineTo(trigX, top + 9);
+        oCtx.closePath();
+        oCtx.fill();
       }
 
+      // Trigger Level reference line (anchored to CH1 in CH1/DUAL, CH2 in CH2)
       const trigBaseY = state.channelView === 'ch2' ? ch2BaseY : ch1BaseY;
       const voltsPerDiv = VOLTS_STEPS[state.voltsIndex];
       const rawY = trigBaseY - (state.triggerLevel / voltsPerDiv) * divH;
-      const isHighlighted = now < state.triggerHighlightUntil;
+      const isHighlighted = now < state.triggerHighlightUntil || hPosHighlighted;
       wasHighlighted = isHighlighted;
 
-      const onScreen = rawY >= top + 4 && rawY <= top + regionH - 4;
-      const markerY = Math.max(top + 8, Math.min(top + regionH - 8, rawY));
-      const lineY = Math.floor(rawY) + 0.5;
+      if (!rollActive) {
+        const onScreen = rawY >= top + 4 && rawY <= top + regionH - 4;
+        const markerY = Math.max(top + 8, Math.min(top + regionH - 8, rawY));
+        const lineY = Math.floor(rawY) + 0.5;
 
-      if (onScreen) {
-        oCtx.strokeStyle = `rgba(255, 200, 70, ${isHighlighted ? 0.85 : 0.38})`;
-        oCtx.lineWidth = isHighlighted ? 1.25 : 1;
-        oCtx.setLineDash([5, 5]);
+        if (onScreen) {
+          oCtx.strokeStyle = `rgba(255, 200, 70, ${now < state.triggerHighlightUntil ? 0.85 : 0.34})`;
+          oCtx.lineWidth = now < state.triggerHighlightUntil ? 1.25 : 1;
+          oCtx.setLineDash([5, 5]);
+          oCtx.beginPath();
+          oCtx.moveTo(22, lineY);
+          oCtx.lineTo(width - 13, lineY);
+          oCtx.stroke();
+          oCtx.setLineDash([]);
+        }
+
+        // Right-edge amber trigger arrow (avoids colliding with left-edge 1▶ / 2▶ markers)
+        oCtx.fillStyle = `rgba(255, 202, 74, ${now < state.triggerHighlightUntil ? 0.95 : 0.78})`;
         oCtx.beginPath();
-        oCtx.moveTo(14, lineY);
-        oCtx.lineTo(width, lineY);
-        oCtx.stroke();
-        oCtx.setLineDash([]);
-      }
+        oCtx.moveTo(width - 1, markerY - 5);
+        oCtx.lineTo(width - 11, markerY);
+        oCtx.lineTo(width - 1, markerY + 5);
+        oCtx.closePath();
+        oCtx.fill();
 
-      oCtx.fillStyle = `rgba(255, 202, 74, ${isHighlighted ? 0.95 : 0.72})`;
-      oCtx.beginPath();
-      oCtx.moveTo(1, markerY - 5);
-      oCtx.lineTo(11, markerY);
-      oCtx.lineTo(1, markerY + 5);
-      oCtx.closePath();
-      oCtx.fill();
-
-      if (isHighlighted || !onScreen) {
-        const trigLabel = state.channelView === 'ch2' ? 'CH2' : 'CH1';
-        const tag = `TRIG ${trigLabel} ${formatTrigger(state.triggerLevel)}`;
-        oCtx.font = '600 11px "Cascadia Mono", Consolas, monospace';
-        const textW = oCtx.measureText(tag).width;
-        const boxX = 16;
-        const boxY = Math.max(top + 8, Math.min(top + regionH - 22, markerY - 9));
-        oCtx.fillStyle = 'rgba(10, 14, 10, 0.84)';
-        oCtx.fillRect(boxX, boxY, textW + 10, 18);
-        oCtx.strokeStyle = 'rgba(255, 200, 70, 0.55)';
-        oCtx.strokeRect(boxX + 0.5, boxY + 0.5, textW + 9, 17);
-        oCtx.fillStyle = '#ffd670';
-        oCtx.textBaseline = 'middle';
-        oCtx.fillText(tag, boxX + 5, boxY + 9.5);
+        if (now < state.triggerHighlightUntil || !onScreen) {
+          const trigLabel = state.channelView === 'ch2' ? 'CH2' : 'CH1';
+          const tag = `TRIG ${trigLabel} ${formatTrigger(state.triggerLevel)}`;
+          oCtx.font = '600 11px "Cascadia Mono", Consolas, monospace';
+          const textW = oCtx.measureText(tag).width;
+          const boxX = width - textW - 26;
+          const boxY = Math.max(top + 8, Math.min(top + regionH - 22, markerY - 9));
+          oCtx.fillStyle = 'rgba(10, 14, 10, 0.84)';
+          oCtx.fillRect(boxX, boxY, textW + 10, 18);
+          oCtx.strokeStyle = 'rgba(255, 200, 70, 0.55)';
+          oCtx.strokeRect(boxX + 0.5, boxY + 0.5, textW + 9, 17);
+          oCtx.fillStyle = '#ffd670';
+          oCtx.textAlign = 'left';
+          oCtx.textBaseline = 'middle';
+          oCtx.fillText(tag, boxX + 5, boxY + 9.5);
+        }
       }
 
       oCtx.restore();
@@ -1687,19 +1968,51 @@
       }
     }
 
-    function strokeBeam(data, triggerOffset, baseY, samplesToDisplay, pxPerVolt, colors) {
-      const startIdx = Math.floor(triggerOffset);
-      const frac = triggerOffset - startIdx;
-      const count = Math.min(Math.ceil(samplesToDisplay) + 2, data.length - startIdx);
+    function strokeBeam(data, drawStartOffset, baseY, samplesToDisplay, pxPerVolt, colors) {
+      const len = data.length;
+      const startIdx = Math.max(0, Math.floor(drawStartOffset));
+      const frac = drawStartOffset - Math.floor(drawStartOffset);
+      const count = Math.min(Math.ceil(samplesToDisplay) + 3, len - startIdx);
+      if (count < 2) return;
 
+      const useCatmullRom = TIMEBASE_STEPS[state.timebaseIndex] <= 0.2 || samplesToDisplay < 120;
       const path = new Path2D();
-      for (let k = 0; k < count; k++) {
-        const x = ((k - frac) / samplesToDisplay) * width;
-        const y = baseY - data[startIdx + k] * pxPerVolt;
-        if (k === 0) {
-          path.moveTo(x, y);
-        } else {
-          path.lineTo(x, y);
+
+      if (useCatmullRom) {
+        // Smooth cubic Catmull-Rom 4x oversampling for ultra-fast timebases (50–200 µs/div)
+        for (let k = 0; k < count - 1; k++) {
+          const i1 = startIdx + k;
+          const i2 = Math.min(len - 1, i1 + 1);
+          const i0 = Math.max(0, i1 - 1);
+          const i3 = Math.min(len - 1, i1 + 2);
+
+          const x1 = ((k - frac) / samplesToDisplay) * width;
+          const x2 = ((k + 1 - frac) / samplesToDisplay) * width;
+          const y0 = baseY - data[i0] * pxPerVolt;
+          const y1 = baseY - data[i1] * pxPerVolt;
+          const y2 = baseY - data[i2] * pxPerVolt;
+          const y3 = baseY - data[i3] * pxPerVolt;
+
+          const q1y = -0.0703125 * y0 + 0.8671875 * y1 + 0.2265625 * y2 - 0.0234375 * y3;
+          const q2y = -0.0625    * y0 + 0.5625    * y1 + 0.5625    * y2 - 0.0625    * y3;
+          const q3y = -0.0234375 * y0 + 0.2265625 * y1 + 0.8671875 * y2 - 0.0703125 * y3;
+          const dx = x2 - x1;
+
+          if (k === 0) path.moveTo(x1, y1);
+          path.lineTo(x1 + dx * 0.25, q1y);
+          path.lineTo(x1 + dx * 0.50, q2y);
+          path.lineTo(x1 + dx * 0.75, q3y);
+          path.lineTo(x2, y2);
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const x = ((k - frac) / samplesToDisplay) * width;
+          const y = baseY - data[startIdx + k] * pxPerVolt;
+          if (k === 0) {
+            path.moveTo(x, y);
+          } else {
+            path.lineTo(x, y);
+          }
         }
       }
 
@@ -1725,25 +2038,116 @@
       pCtx.globalAlpha = 1;
     }
 
-    function renderYTRegion(top, regionH, timeChannels, trigPeak, overrideTrigger, overrideSampleRate) {
-      const timePerDivSec = TIMEBASE_STEPS[state.timebaseIndex] / 1000;
-      const totalTimeSec = timePerDivSec * DIVS_X;
-      const sampleRate = overrideSampleRate || AudioEngine.getSampleRate();
-      const samplesToDisplay = Math.min(totalTimeSec * sampleRate, timeChannels.left.length - 4);
+    const MAX_ROLL_COLS = 1024;
+    const rollColX = new Float32Array(MAX_ROLL_COLS);
+    const rollColTop = new Float32Array(MAX_ROLL_COLS);
+    const rollColBot = new Float32Array(MAX_ROLL_COLS);
 
-      const trigSource = state.channelView === 'ch2' ? timeChannels.right : timeChannels.left;
-      const trigger = overrideTrigger || findLatestTriggerOffset(trigSource, state.triggerLevel, samplesToDisplay, trigPeak);
-      lastTriggerOffset = trigger.offset;
-      lastTriggered = trigger.triggered;
-      if (trigger.triggered !== state.triggered) {
-        state.triggered = trigger.triggered;
-        updateTriggerIndicators();
+    function strokeRollEnvelope(minArr, maxArr, writeIdx, count, windowMs, baseY, pxPerVolt, colors, fillRgb) {
+      if (count < 2 || windowMs < 2) return;
+      const avail = Math.min(count, windowMs);
+      const emptyMs = windowMs - avail;
+      const oldestIdx = (writeIdx - avail + ROLL_CAPACITY) % ROLL_CAPACITY;
+
+      const numCols = Math.max(60, Math.min(MAX_ROLL_COLS, Math.floor(width / 1.5)));
+      const msPerCol = windowMs / numCols;
+
+      let n = 0;
+      let prevMin = 0;
+      let prevMax = 0;
+
+      for (let c = 0; c < numCols; c++) {
+        const t0 = c * msPerCol;
+        const t1 = (c + 1) * msPerCol;
+        if (t1 <= emptyMs) continue;
+
+        const relStart = Math.max(0, Math.floor(t0 - emptyMs));
+        const relEnd = Math.min(avail - 1, Math.max(relStart, Math.floor(t1 - emptyMs)));
+
+        let cMin = Infinity;
+        let cMax = -Infinity;
+        for (let r = relStart; r <= relEnd; r++) {
+          const idx = (oldestIdx + r) % ROLL_CAPACITY;
+          if (minArr[idx] < cMin) cMin = minArr[idx];
+          if (maxArr[idx] > cMax) cMax = maxArr[idx];
+        }
+        if (!Number.isFinite(cMin)) continue;
+
+        // Bridge vertical continuity between adjacent columns on steep transitions
+        if (n > 0) {
+          if (cMin > prevMax) cMin = prevMax;
+          if (cMax < prevMin) cMax = prevMin;
+        }
+        prevMin = cMin;
+        prevMax = cMax;
+
+        rollColX[n] = ((c + 0.5) / numCols) * width;
+        rollColTop[n] = baseY - cMax * pxPerVolt;
+        rollColBot[n] = baseY - cMin * pxPerVolt;
+        n += 1;
       }
 
+      if (n < 2) return;
+
+      // Stage 1: Closed peak-detect phosphor envelope fill (top L->R, bottom R->L)
+      const envPath = new Path2D();
+      envPath.moveTo(rollColX[0], rollColTop[0]);
+      for (let i = 1; i < n; i++) {
+        envPath.lineTo(rollColX[i], rollColTop[i]);
+      }
+      for (let i = n - 1; i >= 0; i--) {
+        envPath.lineTo(rollColX[i], rollColBot[i]);
+      }
+      envPath.closePath();
+
+      // Stage 2: Separate smooth upper (colMax) and lower (colMin) rim traces — NO zigzag
+      const rimPath = new Path2D();
+      rimPath.moveTo(rollColX[0], rollColTop[0]);
+      for (let i = 1; i < n; i++) {
+        rimPath.lineTo(rollColX[i], rollColTop[i]);
+      }
+      rimPath.moveTo(rollColX[0], rollColBot[0]);
+      for (let i = 1; i < n; i++) {
+        rimPath.lineTo(rollColX[i], rollColBot[i]);
+      }
+
+      const inten = state.intensity / 100;
+
+      pCtx.shadowBlur = 0;
+      pCtx.globalAlpha = 1;
+      pCtx.fillStyle = `rgba(${fillRgb}, ${(0.18 + inten * 0.18).toFixed(3)})`;
+      pCtx.fill(envPath);
+
+      pCtx.lineJoin = 'round';
+      pCtx.lineCap = 'round';
+
+      pCtx.strokeStyle = colors.halo;
+      pCtx.globalAlpha = 0.28 + inten * 0.52;
+      pCtx.lineWidth = 1.8 + inten * 1.8;
+      pCtx.shadowColor = colors.halo;
+      pCtx.shadowBlur = 4 + inten * 12;
+      pCtx.stroke(rimPath);
+
+      pCtx.strokeStyle = colors.core;
+      pCtx.globalAlpha = 0.55 + inten * 0.42;
+      pCtx.lineWidth = 0.9 + inten * 0.6;
+      pCtx.shadowColor = colors.coreGlow;
+      pCtx.shadowBlur = 1.5 + inten * 4;
+      pCtx.stroke(rimPath);
+
+      pCtx.shadowBlur = 0;
+      pCtx.globalAlpha = 1;
+    }
+
+    function renderRollRegion(top, regionH, rollSnap) {
+      if (!rollSnap || rollSnap.count < 2) return;
+      const windowMs = Math.min(ROLL_CAPACITY, Math.max(2, Math.round(TIMEBASE_STEPS[state.timebaseIndex] * DIVS_X)));
+
       const divH = regionH / DIVS_Y;
-      const voltsPerDiv = VOLTS_STEPS[state.voltsIndex];
-      const pxPerVolt = divH / voltsPerDiv;
+      const pxPerVolt = divH / VOLTS_STEPS[state.voltsIndex];
       const centerY = top + regionH / 2;
+      const ch1BaseY = centerY - state.vPosCh1 * divH;
+      const ch2BaseY = centerY - state.vPosCh2 * divH;
 
       pCtx.save();
       pCtx.beginPath();
@@ -1751,26 +2155,64 @@
       pCtx.clip();
 
       if (state.channelView === 'ch1') {
-        strokeBeam(timeChannels.left, trigger.offset, centerY, samplesToDisplay, pxPerVolt, CH1_COLORS);
+        strokeRollEnvelope(rollSnap.minL, rollSnap.maxL, rollSnap.writeIdx, rollSnap.count, windowMs, ch1BaseY, pxPerVolt, CH1_COLORS, '45, 255, 87');
       } else if (state.channelView === 'ch2') {
-        strokeBeam(timeChannels.right, trigger.offset, centerY, samplesToDisplay, pxPerVolt, CH2_COLORS);
+        strokeRollEnvelope(rollSnap.minR, rollSnap.maxR, rollSnap.writeIdx, rollSnap.count, windowMs, ch2BaseY, pxPerVolt, CH2_COLORS, '76, 247, 200');
       } else {
-        strokeBeam(
-          timeChannels.right,
-          trigger.offset,
-          centerY + DUAL_OFFSET_DIV * divH,
-          samplesToDisplay,
-          pxPerVolt,
-          CH2_COLORS
-        );
-        strokeBeam(
-          timeChannels.left,
-          trigger.offset,
-          centerY - DUAL_OFFSET_DIV * divH,
-          samplesToDisplay,
-          pxPerVolt,
-          CH1_COLORS
-        );
+        strokeRollEnvelope(rollSnap.minR, rollSnap.maxR, rollSnap.writeIdx, rollSnap.count, windowMs, ch2BaseY, pxPerVolt, CH2_COLORS, '76, 247, 200');
+        strokeRollEnvelope(rollSnap.minL, rollSnap.maxL, rollSnap.writeIdx, rollSnap.count, windowMs, ch1BaseY, pxPerVolt, CH1_COLORS, '45, 255, 87');
+      }
+
+      pCtx.restore();
+    }
+
+    function renderYTRegion(top, regionH, timeChannels, trigPeak, overrideTrigger, overrideSampleRate) {
+      const timePerDivSec = TIMEBASE_STEPS[state.timebaseIndex] / 1000;
+      const totalTimeSec = timePerDivSec * DIVS_X;
+      const sampleRate = overrideSampleRate || AudioEngine.getSampleRate();
+      const samplesToDisplay = Math.min(totalTimeSec * sampleRate, timeChannels.left.length - 4);
+
+      const trigScreenDiv = Math.max(0, Math.min(DIVS_X, 5.0 + state.hPos));
+      const preSamples = (trigScreenDiv / DIVS_X) * samplesToDisplay;
+      const postSamples = samplesToDisplay - preSamples;
+      const leftMargin = Math.ceil(preSamples) + 4;
+      const rightMargin = Math.ceil(postSamples) + 4;
+
+      const trigSource = state.channelView === 'ch2' ? timeChannels.right : timeChannels.left;
+      const trigger =
+        overrideTrigger ||
+        findLatestTriggerOffset(trigSource, state.triggerLevel, samplesToDisplay, trigPeak, leftMargin, rightMargin);
+      lastTriggerOffset = trigger.offset;
+      lastTriggered = trigger.triggered;
+      if (trigger.triggered !== state.triggered) {
+        state.triggered = trigger.triggered;
+        updateTriggerIndicators();
+      }
+
+      let drawStartOffset = trigger.triggered
+        ? trigger.offset - preSamples
+        : Math.max(0, trigSource.length - Math.ceil(samplesToDisplay) - 2);
+      drawStartOffset = Math.max(0, Math.min(trigSource.length - 2, drawStartOffset));
+
+      const divH = regionH / DIVS_Y;
+      const voltsPerDiv = VOLTS_STEPS[state.voltsIndex];
+      const pxPerVolt = divH / voltsPerDiv;
+      const centerY = top + regionH / 2;
+      const ch1BaseY = centerY - state.vPosCh1 * divH;
+      const ch2BaseY = centerY - state.vPosCh2 * divH;
+
+      pCtx.save();
+      pCtx.beginPath();
+      pCtx.rect(0, top, width, regionH);
+      pCtx.clip();
+
+      if (state.channelView === 'ch1') {
+        strokeBeam(timeChannels.left, drawStartOffset, ch1BaseY, samplesToDisplay, pxPerVolt, CH1_COLORS);
+      } else if (state.channelView === 'ch2') {
+        strokeBeam(timeChannels.right, drawStartOffset, ch2BaseY, samplesToDisplay, pxPerVolt, CH2_COLORS);
+      } else {
+        strokeBeam(timeChannels.right, drawStartOffset, ch2BaseY, samplesToDisplay, pxPerVolt, CH2_COLORS);
+        strokeBeam(timeChannels.left, drawStartOffset, ch1BaseY, samplesToDisplay, pxPerVolt, CH1_COLORS);
       }
 
       pCtx.restore();
@@ -1787,8 +2229,8 @@
       const size = Math.min(width, height) * 0.9;
       const divPx = size / DIVS_Y;
       const pxPerVolt = divPx / VOLTS_STEPS[state.voltsIndex];
-      const cx = width / 2;
-      const cy = height / 2;
+      const cx = width / 2 + state.hPos * divPx;
+      const cy = height / 2 - (state.vPosCh1 + state.vPosCh2) * divPx;
       const normDenom = Math.max(1, size * 0.35);
       const inten = state.intensity / 100;
       const useSmooth = state.xyAnalogSmooth;
@@ -2134,8 +2576,10 @@
     }
 
     function measurePeak(data) {
+      // Scan the newest 4096 samples from the tail for responsive metering at 16384 fftSize
+      const start = Math.max(0, data.length - 4096);
       let peak = 0;
-      for (let i = 0; i < data.length; i++) {
+      for (let i = start; i < data.length; i++) {
         const absVal = Math.abs(data[i]);
         if (absVal > peak) peak = absVal;
       }
@@ -2145,7 +2589,7 @@
     function renderFrame(dt, now, timeChannels, freqChannels) {
       if (width === 0 || height === 0) return;
 
-      if (wasHighlighted && now >= state.triggerHighlightUntil) {
+      if (wasHighlighted && now >= Math.max(state.triggerHighlightUntil, state.hPosHighlightUntil)) {
         drawOverlay(now);
       }
 
@@ -2180,8 +2624,12 @@
         activePeak = peakR;
       }
 
+      // TRUE Pre-Gain Raw CLIP metering (immune to Input Gain boost!)
+      const rawPeaks = AudioEngine.readPreGainPeaks();
+      const rawPeak = Math.max(rawPeaks.left, rawPeaks.right);
+
       if (activePeak > SIGNAL_THRESHOLD) state.signalHoldUntil = now + 160;
-      if (activePeak >= CLIP_THRESHOLD) state.clipHoldUntil = now + 280;
+      if (rawPeak >= CLIP_THRESHOLD) state.clipHoldUntil = now + 280;
 
       const nextSignal = now < state.signalHoldUntil;
       const nextClip = now < state.clipHoldUntil;
@@ -2191,18 +2639,30 @@
         updateMeterLEDs();
       }
 
+      // Continuously record 1 ms (min, max) peak-detect pairs synced to exact audioCtx.currentTime
+      RollBuffer.push(AudioEngine.getCurrentTime(), AudioEngine.getSampleRate(), timeChannels.left, timeChannels.right);
+
       updateTunerDisplay(now, freqChannels);
 
+      const rollActive = isRollModeActive();
       const trigPeak = state.channelView === 'ch2' ? peakR : peakL;
       if (state.displayMode === 'yt') {
-        renderYTRegion(0, height, timeChannels, trigPeak);
+        if (rollActive) {
+          renderRollRegion(0, height, RollBuffer.getSnapshot());
+        } else {
+          renderYTRegion(0, height, timeChannels, trigPeak);
+        }
       } else if (state.displayMode === 'xy') {
         renderXY(timeChannels);
       } else if (state.displayMode === 'fft') {
         renderFFTRegion(0, height, freqChannels, dt);
       } else {
         const splitY = Math.floor(height * 0.5);
-        renderYTRegion(0, splitY, timeChannels, trigPeak);
+        if (rollActive) {
+          renderRollRegion(0, splitY, RollBuffer.getSnapshot());
+        } else {
+          renderYTRegion(0, splitY, timeChannels, trigPeak);
+        }
         renderFFTRegion(splitY, height - splitY, freqChannels, dt);
       }
 
@@ -2279,7 +2739,27 @@
     }
 
     function redrawFrozen() {
-      if (!frozenHistory || frozenHistory.length === 0 || width === 0 || height === 0) return;
+      if (width === 0 || height === 0) return;
+
+      const rollActive = isRollModeActive();
+      if (rollActive && frozenRoll) {
+        clearPhosphor();
+        drawOverlay(performance.now());
+        if (state.displayMode === 'yt') {
+          renderRollRegion(0, height, frozenRoll);
+        } else {
+          const splitY = Math.floor(height * 0.5);
+          renderRollRegion(0, splitY, frozenRoll);
+          if (frozenHistory && frozenHistory.length > 0) {
+            const latest = frozenHistory[frozenHistory.length - 1];
+            peakHoldDb.set(latest.peakHold);
+            renderFFTRegion(splitY, height - splitY, { left: latest.freqL, right: latest.freqR }, 0, latest.sampleRate);
+          }
+        }
+        return;
+      }
+
+      if (!frozenHistory || frozenHistory.length === 0) return;
 
       clearPhosphor();
       drawOverlay(performance.now());
@@ -2348,8 +2828,11 @@
     state.hold = !state.hold;
     if (state.hold) {
       frozenHistory = CRTRenderer.captureFrozenHistory();
+      frozenRoll = RollBuffer.clone();
     } else {
       frozenHistory = null;
+      frozenRoll = null;
+      RollBuffer.resyncClock(AudioEngine.getCurrentTime());
     }
     dom.btnHold.classList.toggle('active-amber', state.hold);
     dom.btnHold.setAttribute('aria-pressed', String(state.hold));
@@ -2449,8 +2932,8 @@
     badge.classList.remove('standby', 'locked', 'auto');
     led.classList.remove('on-green', 'on-amber');
 
-    if (!state.powered || state.displayMode === 'xy' || state.displayMode === 'fft') {
-      badge.textContent = state.powered ? 'DEVRE DIŞI' : 'BEKLEME';
+    if (!state.powered || state.displayMode === 'xy' || state.displayMode === 'fft' || isRollModeActive()) {
+      badge.textContent = !state.powered ? 'BEKLEME' : isRollModeActive() ? 'ROLL' : 'DEVRE DIŞI';
       badge.classList.add('standby');
       return;
     }
@@ -2481,6 +2964,10 @@
     const isFftActive = state.displayMode === 'fft' || state.displayMode === 'split';
     const isTimeActive = state.displayMode === 'yt' || state.displayMode === 'split';
     const isXy = state.displayMode === 'xy';
+    const rollActive = isRollModeActive();
+
+    // ROLL badge visibility
+    dom.crtRollBadge.classList.toggle('hidden', !rollActive);
 
     // Source selector buttons & conditional UI rows
     dom.sourceButtons.forEach((btn) => {
@@ -2503,7 +2990,19 @@
     dom.channelGrid.classList.toggle('is-inactive', isXy);
     dom.rowTimebase.classList.toggle('is-inactive', !isTimeActive);
     dom.rowVolts.classList.toggle('is-inactive', state.displayMode === 'fft');
-    dom.moduleTrigger.classList.toggle('is-inactive', !isTimeActive);
+    dom.moduleTrigger.classList.toggle('is-inactive', !isTimeActive || rollActive);
+    dom.modulePosition.classList.toggle('is-inactive', state.displayMode === 'fft');
+    dom.rowVPosCh1.classList.toggle('is-inactive', !isXy && state.channelView === 'ch2');
+    dom.rowVPosCh2.classList.toggle('is-inactive', !isXy && state.channelView === 'ch1');
+    dom.rowHPos.classList.toggle('is-inactive', rollActive);
+
+    // Sync position slider values & readouts
+    dom.ctrlVPosCh1.value = String(state.vPosCh1);
+    dom.ctrlVPosCh2.value = String(state.vPosCh2);
+    dom.ctrlHPos.value = String(state.hPos);
+    dom.valVPosCh1.textContent = formatDivOffset(state.vPosCh1);
+    dom.valVPosCh2.textContent = formatDivOffset(state.vPosCh2);
+    dom.valHPos.textContent = formatDivOffset(state.hPos);
 
     // X-Y projection buttons, analog smooth & exposure readout
     dom.xyStyleButtons.forEach((btn) => {
@@ -2557,11 +3056,17 @@
     });
 
     // Numeric value badges
+    const freqText = formatFreq(state.frequency);
+    dom.ctrlFreq.value = String(freqToSlider(state.frequency));
+    dom.freqPresetButtons.forEach((btn) => {
+      const presetHz = Number(btn.dataset.freq);
+      btn.classList.toggle('active', Math.abs(state.frequency - presetHz) < 0.05);
+    });
     dom.valGain.textContent = gainText;
     dom.valFftSmooth.textContent = state.fftSmoothing.toFixed(2);
     dom.valFreq.textContent = state.stereoTest
-      ? (state.stereoRatio === 'cube' ? '3B Küp (Vektör)' : `${state.frequency} Hz (${state.stereoRatio})`)
-      : `${state.frequency} Hz`;
+      ? (state.stereoRatio === 'cube' ? '3B Küp (Vektör)' : `${freqText} (${state.stereoRatio})`)
+      : freqText;
     dom.valTimebase.textContent = timeText;
     dom.valVolts.textContent = voltsText;
     dom.valTrigger.textContent = trigText;
@@ -2611,15 +3116,21 @@
       ? (state.stereoTest
           ? (state.stereoRatio === 'cube'
               ? 'SRC: SAF VEKTÖR • 3B DÖNEN KÜP'
-              : `SRC: STEREO X-Y (${state.stereoRatio}) • ${state.frequency} Hz`)
-          : `SRC: ${srcLabel} • ${state.frequency} Hz (${waveLabel})`)
+              : `SRC: STEREO X-Y (${state.stereoRatio}) • ${freqText}`)
+          : `SRC: ${srcLabel} • ${freqText} (${waveLabel})`)
       : state.source === 'file' && state.fileLoaded
         ? `SRC: DOSYA • ${state.fileName.slice(0, 28)}`
         : `SRC: ${srcLabel} • HAM GİRİŞ`;
     dom.hudTime.textContent = isXy
       ? `PENCERE: ${state.xyWindow} örn (${state.xyStyle === 'dots' ? 'NOKTA' : 'IŞIN'})`
-      : `ZAMAN: ${timeText}`;
-    dom.hudTrig.textContent = isXy ? `VOLTS: ${voltsText}` : `TRIG (${trigCh}) ↗: ${trigText}`;
+      : rollActive
+        ? `ZAMAN: ${timeText} (ROLL)`
+        : `ZAMAN: ${timeText}`;
+    dom.hudTrig.textContent = isXy
+      ? `VOLTS: ${voltsText}`
+      : rollActive
+        ? 'AKIM: SAĞDAN SOLA'
+        : `TRIG (${trigCh}) ↗: ${trigText}`;
 
     updateFilePlayerUI();
     updateAlertUI();
@@ -2669,6 +3180,7 @@
     state.clipActive = false;
     CRTRenderer.resetPeakHold();
     CRTRenderer.resetHistory();
+    RollBuffer.reset();
     setAlert('info', 'Ekran/sekme paylaşımı durduruldu. Test Osilatörü moduna geçildi.');
 
     if (state.powered) {
@@ -2711,6 +3223,7 @@
     state.clipActive = false;
     CRTRenderer.resetPeakHold();
     CRTRenderer.resetHistory();
+    RollBuffer.reset();
     setAlert(null, '');
 
     if (nextSource !== 'oscillator') {
@@ -2974,6 +3487,7 @@
         state.clipActive = false;
         CRTRenderer.resetPeakHold();
         CRTRenderer.resetHistory();
+        RollBuffer.reset();
         await AudioEngine.stop();
         updateUI();
       }
@@ -2998,9 +3512,18 @@
       btn.addEventListener('click', () => {
         const ch = btn.dataset.channel;
         if (!ch || !CHANNEL_LABELS[ch]) return;
+        const prev = state.channelView;
         state.channelView = ch;
+        if (ch === 'dual' && prev !== 'dual') {
+          state.vPosCh1 = 2.0;
+          state.vPosCh2 = -2.0;
+        } else if (ch !== 'dual' && prev === 'dual') {
+          state.vPosCh1 = 0.0;
+          state.vPosCh2 = 0.0;
+        }
         CRTRenderer.resetPeakHold();
         CRTRenderer.drawOverlay(performance.now());
+        if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
         updateUI();
       });
     });
@@ -3045,9 +3568,20 @@
     });
 
     dom.ctrlFreq.addEventListener('input', (e) => {
-      state.frequency = Number(e.target.value);
+      state.frequency = sliderToFreq(Number(e.target.value));
       AudioEngine.setFrequency(state.frequency);
       updateUI();
+    });
+
+    dom.freqPresetButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const hz = Number(btn.dataset.freq);
+        if (!Number.isFinite(hz) || hz < 1 || hz > 2000) return;
+        state.frequency = hz;
+        dom.ctrlFreq.value = String(freqToSlider(hz));
+        AudioEngine.setFrequency(hz);
+        updateUI();
+      });
     });
 
     // Stereo Lissajous test oscillator toggle & ratio buttons
@@ -3092,10 +3626,11 @@
       });
     });
 
-    // Time/Div, Volts/Div, Trigger, CRT Physics
+    // Time/Div, Volts/Div, Position (V-Pos / H-Pos), Trigger, CRT Physics
     dom.ctrlTimebase.addEventListener('input', (e) => {
       state.timebaseIndex = Number(e.target.value);
-      if (state.hold && frozenHistory && frozenHistory.length) CRTRenderer.redrawFrozen();
+      CRTRenderer.drawOverlay(performance.now());
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
       updateUI();
     });
 
@@ -3103,7 +3638,51 @@
       state.voltsIndex = Number(e.target.value);
       state.triggerHighlightUntil = performance.now() + 900;
       CRTRenderer.drawOverlay(performance.now());
-      if (state.hold && frozenHistory && frozenHistory.length) CRTRenderer.redrawFrozen();
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
+      updateUI();
+    });
+
+    dom.ctrlVPosCh1.addEventListener('input', (e) => {
+      state.vPosCh1 = Number(e.target.value);
+      CRTRenderer.drawOverlay(performance.now());
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
+      updateUI();
+    });
+
+    dom.btnVPosCh1Zero.addEventListener('click', () => {
+      state.vPosCh1 = 0;
+      CRTRenderer.drawOverlay(performance.now());
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
+      updateUI();
+    });
+
+    dom.ctrlVPosCh2.addEventListener('input', (e) => {
+      state.vPosCh2 = Number(e.target.value);
+      CRTRenderer.drawOverlay(performance.now());
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
+      updateUI();
+    });
+
+    dom.btnVPosCh2Zero.addEventListener('click', () => {
+      state.vPosCh2 = 0;
+      CRTRenderer.drawOverlay(performance.now());
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
+      updateUI();
+    });
+
+    dom.ctrlHPos.addEventListener('input', (e) => {
+      state.hPos = Number(e.target.value);
+      state.hPosHighlightUntil = performance.now() + 1000;
+      CRTRenderer.drawOverlay(performance.now());
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
+      updateUI();
+    });
+
+    dom.btnHPosZero.addEventListener('click', () => {
+      state.hPos = 0;
+      state.hPosHighlightUntil = performance.now() + 1000;
+      CRTRenderer.drawOverlay(performance.now());
+      if (state.hold && (frozenHistory || frozenRoll)) CRTRenderer.redrawFrozen();
       updateUI();
     });
 

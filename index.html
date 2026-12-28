@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CRT Osiloskop</title>
+  <title>TEK-WEB 465 — CRT Osiloskop</title>
   <link rel="stylesheet" href="./style.css">
   <script src="./app.js" defer></script>
 </head>
@@ -19,6 +19,7 @@
     <header class="top-bar">
       <div class="brand-group">
         <div class="brand-badge">TEK-WEB 465</div>
+        <div class="brand-subtitle">CRT OSİLOSKOP</div>
       </div>
 
       <div class="telemetry-strip" aria-label="Canlı Ölçüm Özeti">
@@ -44,11 +45,11 @@
         </div>
         <div class="telemetry-item">
           <span class="telemetry-label">ZAMAN</span>
-          <span class="telemetry-value" id="tel-time">1.0 ms/div</span>
+          <span class="telemetry-value" id="tel-time">2 ms/div</span>
         </div>
         <div class="telemetry-item">
           <span class="telemetry-label">GENLİK</span>
-          <span class="telemetry-value" id="tel-volts">0.50 V/div</span>
+          <span class="telemetry-value" id="tel-volts">500 mV/div</span>
         </div>
         <div class="telemetry-item">
           <span class="telemetry-label">ÖRNEK</span>
@@ -113,14 +114,15 @@
             <div class="crt-vignette" aria-hidden="true"></div>
             <div class="crt-hud" id="crt-hud" aria-hidden="true">
               <div class="hud-row hud-top">
-                <span id="hud-ch1">CH1: 0.50 V/div &bull; GAIN 1.00x</span>
+                <span id="hud-ch1">CH1: 500 mV/div &bull; GAIN 1.00x</span>
                 <span id="hud-freq">SRC: OSİLATÖR &bull; 440 Hz (SİNÜS)</span>
               </div>
               <div class="hud-row hud-bottom">
-                <span id="hud-time">ZAMAN: 1.0 ms/div</span>
+                <span id="hud-time">ZAMAN: 2 ms/div</span>
                 <span id="hud-trig">TRIG (CH1) ↗: +0.00 V</span>
               </div>
             </div>
+            <div class="crt-roll-badge hidden" id="crt-roll-badge" aria-live="polite">ROLL</div>
             <div class="crt-hold-badge hidden" id="crt-hold-badge" aria-live="polite">HOLD</div>
             <div class="crt-drop-overlay hidden" id="crt-drop-overlay" aria-hidden="true">
               <div class="drop-title">Ses Dosyasını Bırakın</div>
@@ -131,7 +133,7 @@
               <div class="standby-sub">BAŞLATMAK İÇİN GÜÇ DÜĞMESİNE BASIN</div>
             </div>
           </div>
-          <span class="bezel-mark bezel-mark-bottom">INTERACTIVE LATENCY &bull; ADDITIVE X-Y PHOSPHOR &bull; SCHMITT TRIGGER</span>
+          <span class="bezel-mark bezel-mark-bottom">INTERACTIVE LATENCY &bull; 8192 BUFFER &bull; SCHMITT TRIGGER &bull; 1-2-5 SCALES</span>
         </div>
 
         <!-- Hover corner button to exit Pure CRT mode -->
@@ -382,8 +384,13 @@
               <label for="ctrl-freq">Frekans</label>
               <span class="ctrl-value" id="val-freq">440 Hz</span>
             </div>
-            <input type="range" id="ctrl-freq" min="50" max="2000" step="1" value="440">
-            <div class="range-scale"><span>50 Hz</span><span>1 kHz</span><span>2 kHz</span></div>
+            <input type="range" id="ctrl-freq" min="0" max="1000" step="1" value="801">
+            <div class="range-scale"><span>1 Hz</span><span>45 Hz</span><span>2 kHz</span></div>
+            <div class="freq-presets" role="group" aria-label="Hızlı frekans ön ayarları">
+              <button type="button" class="btn-preset" data-freq="1">1 Hz</button>
+              <button type="button" class="btn-preset" data-freq="50">50 Hz</button>
+              <button type="button" class="btn-preset active" data-freq="440">440 Hz</button>
+            </div>
           </div>
 
           <!-- Stereo X-Y Lissajous Test Mode -->
@@ -420,18 +427,59 @@
           <div class="ctrl-row" id="row-timebase">
             <div class="ctrl-label-row">
               <label for="ctrl-timebase">Time / Div</label>
-              <span class="ctrl-value" id="val-timebase">1.0 ms/div</span>
+              <span class="ctrl-value" id="val-timebase">2 ms/div</span>
             </div>
-            <input type="range" id="ctrl-timebase" min="0" max="5" step="1" value="3">
-            <div class="range-scale"><span>0.1 ms</span><span>1.0 ms</span><span>5.0 ms</span></div>
+            <input type="range" id="ctrl-timebase" min="0" max="13" step="1" value="5">
+            <div class="range-scale"><span>50 µs</span><span>2 ms</span><span>1 s</span></div>
           </div>
           <div class="ctrl-row" id="row-volts">
             <div class="ctrl-label-row">
               <label for="ctrl-volts">Volts / Div</label>
-              <span class="ctrl-value" id="val-volts">0.50 V/div</span>
+              <span class="ctrl-value" id="val-volts">500 mV/div</span>
             </div>
-            <input type="range" id="ctrl-volts" min="0" max="5" step="1" value="3">
-            <div class="range-scale"><span>0.1 V</span><span>0.5 V</span><span>2.0 V</span></div>
+            <input type="range" id="ctrl-volts" min="0" max="9" step="1" value="5">
+            <div class="range-scale"><span>10 mV</span><span>500 mV</span><span>10 V</span></div>
+          </div>
+        </section>
+
+        <!-- 8b. Vertical & Horizontal Position Controls -->
+        <section class="ctrl-module module-position" id="module-position">
+          <div class="module-header">
+            <span class="module-title">POZİSYON (V-POS / H-POS)</span>
+            <span class="module-code">POS</span>
+          </div>
+          <div class="ctrl-row" id="row-vpos-ch1">
+            <div class="ctrl-label-row">
+              <label for="ctrl-vpos-ch1">CH1 V-Pos</label>
+              <div class="trigger-value-wrap">
+                <span class="ctrl-value" id="val-vpos-ch1">+0.0 div</span>
+                <button type="button" id="btn-vpos-ch1-zero" class="btn-mini" title="CH1 dikey pozisyonu sıfırla">0</button>
+              </div>
+            </div>
+            <input type="range" id="ctrl-vpos-ch1" min="-4" max="4" step="0.1" value="0">
+            <div class="range-scale"><span>-4 div</span><span>0</span><span>+4 div</span></div>
+          </div>
+          <div class="ctrl-row" id="row-vpos-ch2">
+            <div class="ctrl-label-row">
+              <label for="ctrl-vpos-ch2">CH2 V-Pos</label>
+              <div class="trigger-value-wrap">
+                <span class="ctrl-value value-ch2" id="val-vpos-ch2">+0.0 div</span>
+                <button type="button" id="btn-vpos-ch2-zero" class="btn-mini" title="CH2 dikey pozisyonu sıfırla">0</button>
+              </div>
+            </div>
+            <input type="range" id="ctrl-vpos-ch2" class="slider-ch2" min="-4" max="4" step="0.1" value="0">
+            <div class="range-scale"><span>-4 div</span><span>0</span><span>+4 div</span></div>
+          </div>
+          <div class="ctrl-row" id="row-hpos">
+            <div class="ctrl-label-row">
+              <label for="ctrl-hpos">H-Pos</label>
+              <div class="trigger-value-wrap">
+                <span class="ctrl-value value-amber" id="val-hpos">+0.0 div</span>
+                <button type="button" id="btn-hpos-zero" class="btn-mini" title="Yatay pozisyonu sıfırla">0</button>
+              </div>
+            </div>
+            <input type="range" id="ctrl-hpos" class="slider-amber" min="-5" max="5" step="0.1" value="0">
+            <div class="range-scale"><span>-5 div</span><span>0</span><span>+5 div</span></div>
           </div>
         </section>
 

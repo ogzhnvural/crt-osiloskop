@@ -1,5 +1,5 @@
 /* ============================================================
-   CRT Görünümlü Tarayıcı Osiloskopu — Faz 4 (Final)
+   TEK-WEB 465 — CRT Görünümlü Tarayıcı Osiloskopu
    Tektronix / HP Laboratuvar Cihazı Estetiği (Saf CSS)
    ============================================================ */
 
@@ -527,6 +527,26 @@ body {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+}
+
+/* ROLL Mode Badge inside CRT */
+.crt-roll-badge {
+  position: absolute;
+  top: 32px;
+  left: 14px;
+  z-index: 6;
+  padding: 3px 9px;
+  border-radius: 4px;
+  border: 1px solid rgba(76, 247, 200, 0.78);
+  background: rgba(4, 24, 18, 0.86);
+  color: #7dffb3;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-shadow: 0 0 8px rgba(76, 247, 200, 0.55);
+  box-shadow: 0 0 12px rgba(76, 247, 200, 0.22);
+  pointer-events: none;
 }
 
 /* HOLD Amber Badge inside CRT */
@@ -1258,6 +1278,10 @@ select#ctrl-mic-device:focus-visible {
   color: #ffcf6e;
 }
 
+.ctrl-value.value-ch2 {
+  color: #7dffda;
+}
+
 .trigger-value-wrap {
   display: flex;
   align-items: center;
@@ -1279,6 +1303,38 @@ select#ctrl-mic-device:focus-visible {
 .btn-mini:hover {
   border-color: var(--accent-amber);
   color: #ffd57a;
+}
+
+.freq-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.btn-preset {
+  padding: 3px 4px;
+  border-radius: 3px;
+  border: 1px solid #2b3340;
+  background: linear-gradient(180deg, #212630 0%, #171b22 100%);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.btn-preset:hover {
+  color: var(--text-main);
+  border-color: #465264;
+}
+
+.btn-preset.active {
+  color: #a6ffba;
+  border-color: rgba(45, 255, 87, 0.58);
+  background: linear-gradient(180deg, #1b3122 0%, #112116 100%);
+  box-shadow: 0 0 6px rgba(45, 255, 87, 0.14);
 }
 
 .range-scale {
@@ -1333,6 +1389,13 @@ input[type="range"].slider-amber::-webkit-slider-thumb {
     inset 0 1px 0 rgba(255, 255, 255, 0.3),
     0 1px 3px rgba(0, 0, 0, 0.85),
     0 -1px 0 0 #e8a838 inset;
+}
+
+input[type="range"].slider-ch2::-webkit-slider-thumb {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 1px 3px rgba(0, 0, 0, 0.85),
+    0 -1px 0 0 #4cf7c8 inset;
 }
 
 input[type="range"]::-moz-range-track {
