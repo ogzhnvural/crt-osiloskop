@@ -17,7 +17,10 @@
   const SCHMITT_HYSTERESIS_MAX = 0.025;                  // 2.5% full-scale Schmitt hysteresis band
   const SIGNAL_THRESHOLD = 0.008;
   const CLIP_THRESHOLD = 0.98;                           // true pre-gain raw clipping threshold
-  const PHOSPHOR_BG_SOLID = 'rgb(2, 12, 5)';
+  const PHOSPHOR_BG_SOLID = 'rgb(6, 18, 10)';
+  const CANVAS_BG_HEX = '#06130b';
+  const SPECTRUM_FFT_SIZE = 4096;
+  const TRIGGER_MAX_SEARCH_SEC = 0.03; // ~30 ms freshest trigger search window
 
   // FFT & Tuner constants
   const FFT_SIZE = 16384;
@@ -31,7 +34,8 @@
   const FFT_DB_TICKS = [0, -20, -40, -60, -80, -100];
   const PEAK_HOLD_DECAY_DB_PER_SEC = 12;
   const TUNER_NOISE_FLOOR_DB = -62;
-  const TUNER_UPDATE_INTERVAL_MS = 110;
+  const TUNER_UPDATE_INTERVAL_MS = 60;
+  const DOM_TELEMETRY_INTERVAL_MS = 55;
   const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
   // Stereo Lissajous test oscillator constants
@@ -44,15 +48,21 @@
   const LISSAJOUS_DRIFT_HZ = 0.22;
 
   const CH1_COLORS = {
-    halo: '#2dff57',
-    core: '#d8ffe0',
-    coreGlow: '#7dff98',
+    halo: '#38ff6c',
+    shadowColor: '#22ff55',
+    haloStroke: 'rgba(56, 255, 112, 0.90)',
+    core: '#b9ffcd',
+    coreRgba: 'rgba(185, 255, 205, 0.65)',
+    rgb: '56, 255, 112',
   };
 
   const CH2_COLORS = {
     halo: '#4cf7c8',
-    core: '#e2fff8',
-    coreGlow: '#7dffb3',
+    shadowColor: '#3cf5c8',
+    haloStroke: 'rgba(76, 247, 200, 0.90)',
+    core: '#c3fff0',
+    coreRgba: 'rgba(195, 255, 240, 0.65)',
+    rgb: '76, 247, 200',
   };
 
   const WAVE_LABELS = {
@@ -112,8 +122,8 @@
     triggered: false,
     signalActive: false,
     clipActive: false,
-    signalHoldUntil: 0,
-    clipHoldUntil: 0,
+    signalHoldFrames: 0,    // 60 Hz frame units (0.16 s = 9.6 frames)
+    clipHoldFrames: 0,      // 60 Hz frame units (0.28 s = 16.8 frames)
     triggerHighlightUntil: 0,
     hPosHighlightUntil: 0,
     detectedFreq: null,     // { hz: number, note: string } | null
@@ -193,6 +203,7 @@
     ctrlGain: document.getElementById('ctrl-gain'),
     valGain: document.getElementById('val-gain'),
     btnGainUnity: document.getElementById('btn-gain-unity'),
+    gainPresetButtons: Array.from(document.querySelectorAll('.btn-gain-preset')),
 
     moduleSignal: document.getElementById('module-signal'),
     waveButtons: Array.from(document.querySelectorAll('.wave-btn')),
@@ -593,6 +604,8 @@
     let splitter = null;
     let analyserL = null;
     let analyserR = null;
+    let fftAnalyserL = null;
+    let fftAnalyserR = null;
     let monitorGain = null;
 
     let timeBufferL = null;
@@ -631,6 +644,7 @@
     let isMonitorConnected = false;
     let disconnectTimer = null;
     let sessionToken = 0;
+    let lastAppliedFftSmoothing = -1;
 
     // Keep player UI synced with HTML5 Audio element
     fileAudioEl.addEventListener('loadedmetadata', () => {
@@ -667,10 +681,19 @@
       }
 
       try {
-        ctx = new AudioCtx({ latencyHint: 'interactive' });
+        ctx = new AudioCtx({ latencyHint: 0 });
       } catch (_) {
-        ctx = new AudioCtx();
+        try {
+          ctx = new AudioCtx({ latencyHint: 'interactive' });
+        } catch (__) {
+          ctx = new AudioCtx();
+        }
       }
+
+      const baseLatencyMs = typeof ctx.baseLatency === 'number' && Number.isFinite(ctx.baseLatency)
+        ? (ctx.baseLatency * 1000).toFixed(1)
+        : 'n/a';
+      console.log('Audio baseLatency:', baseLatencyMs, 'ms', 'sampleRate:', ctx.sampleRate);
 
       // Unity stereo input bus feeds BOTH raw pre-gain CLIP meter AND pre-amp gain stage
       inputBus = ctx.createGain();
@@ -703,8 +726,11 @@
       splitter = ctx.createChannelSplitter(2);
       analyserL = ctx.createAnalyser();
       analyserR = ctx.createAnalyser();
+      fftAnalyserL = ctx.createAnalyser();
+      fftAnalyserR = ctx.createAnalyser();
       monitorGain = ctx.createGain();
 
+      // Primary time-domain analysers (16384 for Y-T incl. 20 ms/div, X-Y, and ROLL)
       analyserL.fftSize = FFT_SIZE;
       analyserL.minDecibels = FFT_MIN_DB;
       analyserL.maxDecibels = FFT_MAX_DB;
@@ -715,6 +741,18 @@
       analyserR.maxDecibels = FFT_MAX_DB;
       analyserR.smoothingTimeConstant = state.fftSmoothing;
 
+      // Parallel fast FFT spectrum analysers (fixed 4096)
+      fftAnalyserL.fftSize = SPECTRUM_FFT_SIZE;
+      fftAnalyserL.minDecibels = FFT_MIN_DB;
+      fftAnalyserL.maxDecibels = FFT_MAX_DB;
+      fftAnalyserL.smoothingTimeConstant = state.fftSmoothing;
+
+      fftAnalyserR.fftSize = SPECTRUM_FFT_SIZE;
+      fftAnalyserR.minDecibels = FFT_MIN_DB;
+      fftAnalyserR.maxDecibels = FFT_MAX_DB;
+      fftAnalyserR.smoothingTimeConstant = state.fftSmoothing;
+      lastAppliedFftSmoothing = -1;
+
       monitorGain.gain.value = 0;
 
       // Persistent analysis graph (NOT connected to destination)
@@ -722,6 +760,8 @@
       preAmpGain.connect(splitter);
       splitter.connect(analyserL, 0);
       splitter.connect(analyserR, 1);
+      splitter.connect(fftAnalyserL, 0);
+      splitter.connect(fftAnalyserR, 1);
 
       // Persistent local audio file nodes (created once per AudioContext)
       fileSourceNode = ctx.createMediaElementSource(fileAudioEl);
@@ -730,8 +770,8 @@
 
       timeBufferL = new Float32Array(analyserL.fftSize);
       timeBufferR = new Float32Array(analyserR.fftSize);
-      freqBufferL = new Float32Array(analyserL.frequencyBinCount);
-      freqBufferR = new Float32Array(analyserR.frequencyBinCount);
+      freqBufferL = new Float32Array(fftAnalyserL.frequencyBinCount).fill(FFT_MIN_DB);
+      freqBufferR = new Float32Array(fftAnalyserR.frequencyBinCount).fill(FFT_MIN_DB);
     }
 
     function connectMonitor() {
@@ -1010,29 +1050,43 @@
       }
 
       let stream;
+      const displayConstraints = {
+        video: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 2,
+        },
+      };
       try {
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            width: { ideal: 16 },
-            height: { ideal: 16 },
-            frameRate: { ideal: 1, max: 5 },
-          },
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-          },
-        });
+        stream = await navigator.mediaDevices.getDisplayMedia(displayConstraints);
       } catch (err) {
         if (err && err.name === 'OverconstrainedError') {
-          stream = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            },
-          });
+          try {
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                channelCount: { ideal: 2 },
+              },
+            });
+          } catch (err2) {
+            if (err2 && err2.name === 'OverconstrainedError') {
+              stream = await navigator.mediaDevices.getDisplayMedia({
+                video: true,
+                audio: {
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                },
+              });
+            } else {
+              throw err2;
+            }
+          }
         } else {
           throw err;
         }
@@ -1053,9 +1107,24 @@
         throw err;
       }
 
+      // Chrome tab-share safety: keep video track alive (do NOT call stop()) and disable it without attaching to a <video> element
+      stream.getVideoTracks().forEach((track) => {
+        track.enabled = false;
+      });
+
+      const hasLiveAudio = audioTracks.some((track) => track.readyState === 'live');
+      if (!hasLiveAudio) {
+        stopStreamTracks(stream);
+        const err = new Error(
+          'Ses paylaşılmadı: Lütfen paylaşım ekranında sekme/sistem sesi kutucuğunu işaretleyin.'
+        );
+        err.code = 'NO_AUDIO_TRACK';
+        throw err;
+      }
+
       activeStream = stream;
       mediaSourceNode = ctx.createMediaStreamSource(stream);
-      // NEVER connect display audio to ctx.destination
+      // Connect at unity 1.0x (0 dB) directly to inputBus; NEVER connect display audio to ctx.destination
       mediaSourceNode.connect(inputBus);
       hasActiveSource = true;
 
@@ -1069,7 +1138,7 @@
         }
       };
 
-      stream.getTracks().forEach((track) => {
+      audioTracks.forEach((track) => {
         track.onended = handleEnded;
       });
 
@@ -1187,8 +1256,30 @@
     }
 
     function setFftSmoothing(val) {
-      if (analyserL) analyserL.smoothingTimeConstant = val;
-      if (analyserR) analyserR.smoothingTimeConstant = val;
+      const clamped = Math.max(0, Math.min(0.995, Number(val) || 0));
+      lastAppliedFftSmoothing = clamped;
+      if (analyserL) analyserL.smoothingTimeConstant = clamped;
+      if (analyserR) analyserR.smoothingTimeConstant = clamped;
+      if (fftAnalyserL) fftAnalyserL.smoothingTimeConstant = clamped;
+      if (fftAnalyserR) fftAnalyserR.smoothingTimeConstant = clamped;
+    }
+
+    function syncFftSmoothingForDt(dtSec, userSmoothing) {
+      if (!fftAnalyserL && !analyserL) return;
+      const clampedUser = Math.max(0, Math.min(0.99, Number(userSmoothing) || 0));
+      const clampedDt = Math.min(Math.max(dtSec, 0.001), 0.05);
+      const effective = clampedUser <= 0
+        ? 0
+        : Math.min(0.995, Math.pow(clampedUser, clampedDt * 60));
+      if (Math.abs(effective - lastAppliedFftSmoothing) < 0.0005) return;
+      setFftSmoothing(effective);
+    }
+
+    function getBaseLatencyMs() {
+      if (!ctx || typeof ctx.baseLatency !== 'number' || !Number.isFinite(ctx.baseLatency)) {
+        return null;
+      }
+      return ctx.baseLatency * 1000;
     }
 
     function setWaveform(type) {
@@ -1229,14 +1320,20 @@
     function readFreqChannels() {
       if (!hasActiveSource) return null;
       if (vectorCubeActive) {
-        return VectorCubeGen.getSilentFreq();
+        const silent = VectorCubeGen.getSilentFreq();
+        const binCount = SPECTRUM_FFT_SIZE / 2;
+        return {
+          left: silent.left.subarray(0, binCount),
+          right: silent.right.subarray(0, binCount),
+          fftSize: SPECTRUM_FFT_SIZE,
+        };
       }
-      if (!analyserL || !analyserR || !freqBufferL || !freqBufferR) {
+      if (!fftAnalyserL || !fftAnalyserR || !freqBufferL || !freqBufferR) {
         return null;
       }
-      analyserL.getFloatFrequencyData(freqBufferL);
-      analyserR.getFloatFrequencyData(freqBufferR);
-      return { left: freqBufferL, right: freqBufferR };
+      fftAnalyserL.getFloatFrequencyData(freqBufferL);
+      fftAnalyserR.getFloatFrequencyData(freqBufferR);
+      return { left: freqBufferL, right: freqBufferR, fftSize: fftAnalyserL.fftSize };
     }
 
     function readPreGainPeaks() {
@@ -1286,6 +1383,8 @@
       setAudioMonitor,
       setInputGain,
       setFftSmoothing,
+      syncFftSmoothingForDt,
+      getBaseLatencyMs,
       setWaveform,
       setFrequency,
       setStereoRatio,
@@ -1344,12 +1443,15 @@
   /* ============================================================
      6. Schmitt Trigger Rising-Edge Detection (Pre/Post-Trigger H-Pos)
      ============================================================ */
-  function findLatestTriggerOffset(data, level, samplesToDisplay, signalPeak, leftMargin, rightMargin) {
+  function findLatestTriggerOffset(data, level, samplesToDisplay, signalPeak, leftMargin, rightMargin, sampleRate) {
+    const sr = sampleRate || 48000;
+    const latestStart = Math.max(0, data.length - Math.ceil(samplesToDisplay));
+    const maxSearch = Math.min(Math.round(sr * TRIGGER_MAX_SEARCH_SEC), latestStart);
     const fallbackStart = Math.max(0, data.length - Math.ceil(samplesToDisplay) - 2);
     const lMargin = Math.max(1, Math.min(data.length - 2, leftMargin));
     const rMargin = Math.max(2, Math.min(data.length - 1, rightMargin));
     const latestTrig = Math.max(1, data.length - rMargin);
-    const earliestTrig = Math.max(1, Math.min(latestTrig, lMargin));
+    const earliestTrig = Math.max(lMargin, latestTrig - maxSearch);
 
     // 2–3% hysteresis band scaled gently to signal amplitude for rock-steady locking
     const hyst = Math.min(SCHMITT_HYSTERESIS_MAX, Math.max(0.004, signalPeak * 0.03));
@@ -1388,6 +1490,7 @@
      ============================================================ */
   let lastTunerUpdate = 0;
   let smoothedTunerHz = 0;
+  let lastTelFreqText = '';
 
   function detectDominantFrequency(freqData, sampleRate, fftSize) {
     const binHz = sampleRate / fftSize;
@@ -1429,7 +1532,10 @@
     if (!state.powered || !freqChannels || !state.signalActive) {
       smoothedTunerHz = 0;
       state.detectedFreq = null;
-      dom.telFreq.textContent = '--';
+      if (lastTelFreqText !== '--') {
+        dom.telFreq.textContent = '--';
+        lastTelFreqText = '--';
+      }
       return;
     }
 
@@ -1437,11 +1543,15 @@
       ? freqChannels.right
       : freqChannels.left;
 
-    const detected = detectDominantFrequency(src, AudioEngine.getSampleRate(), FFT_SIZE);
+    const activeFftSize = freqChannels.fftSize || src.length * 2;
+    const detected = detectDominantFrequency(src, AudioEngine.getSampleRate(), activeFftSize);
     if (!detected) {
       smoothedTunerHz = 0;
       state.detectedFreq = null;
-      dom.telFreq.textContent = '--';
+      if (lastTelFreqText !== '--') {
+        dom.telFreq.textContent = '--';
+        lastTelFreqText = '--';
+      }
       return;
     }
 
@@ -1453,7 +1563,11 @@
 
     const note = freqToNote(smoothedTunerHz);
     state.detectedFreq = { hz: smoothedTunerHz, note };
-    dom.telFreq.textContent = `${smoothedTunerHz.toFixed(1)} Hz (${note})`;
+    const nextText = `${smoothedTunerHz.toFixed(1)} Hz (${note})`;
+    if (nextText !== lastTelFreqText) {
+      dom.telFreq.textContent = nextText;
+      lastTelFreqText = nextText;
+    }
   }
 
   /* ============================================================
@@ -1464,24 +1578,46 @@
   let frozenRoll = null;
 
   const CRTRenderer = (() => {
-    const pCanvas = dom.phosphorCanvas;
-    const oCanvas = dom.overlayCanvas;
-    const pCtx = pCanvas.getContext('2d', { alpha: false });
-    const oCtx = oCanvas.getContext('2d');
+    // 2-DOM-canvas CRT glass architecture (zero offscreen drawImage chain, zero shadowBlur, dpr = 1):
+    //  1) mainCanvas      — opaque #050907, draws live signal directly (Y-T, X-Y, ROLL, FFT, Peak Hold)
+    //  2) graticuleCanvas — transparent overlay, redrawn only on resize / mode / scale / highlight
+    const mainCanvas = dom.phosphorCanvas;
+    const graticuleCanvas = dom.overlayCanvas;
+    const mainCtx = mainCanvas.getContext('2d', { alpha: false });
+    const graticuleCtx = graticuleCanvas.getContext('2d');
+    const FADE_MIN_STEP = 0.02;
+    let fadeAccum = 0;
+    let cachedBgGrad = null;
+    let cachedFftGrad = null;
+    let cachedFftGradKey = '';
 
-    const peakHoldDb = new Float32Array(FFT_SIZE / 2);
-    peakHoldDb.fill(FFT_MIN_DB);
-    const combinedFreq = new Float32Array(FFT_SIZE / 2);
+    let peakHoldDb = new Float32Array(SPECTRUM_FFT_SIZE / 2).fill(FFT_MIN_DB);
+    let combinedFreq = new Float32Array(SPECTRUM_FFT_SIZE / 2);
+    const MAX_FFT_CURVE_PTS = 4096;
+    const fftPtX = new Float32Array(MAX_FFT_CURVE_PTS);
+    const fftPtY = new Float32Array(MAX_FFT_CURVE_PTS);
+    const MAX_FFT_ENV_PTS = 2048;
+    const fftEnvX = new Float32Array(MAX_FFT_ENV_PTS);
+    const fftEnvY = new Float32Array(MAX_FFT_ENV_PTS);
+    const fftPeakY = new Float32Array(MAX_FFT_ENV_PTS);
+
+    function ensureFftBinBuffers(binCount) {
+      if (peakHoldDb.length === binCount) return;
+      peakHoldDb = new Float32Array(binCount).fill(FFT_MIN_DB);
+      combinedFreq = new Float32Array(binCount);
+    }
 
     // Pre-allocated 12-frame ring buffer for brightness-preserving HOLD + Resize/[F] replay
     const historyRing = Array.from({ length: HISTORY_SIZE }, () => ({
       valid: false,
-      dt: 16.667,
+      dt: 1 / 60,
       timeL: new Float32Array(FFT_SIZE),
       timeR: new Float32Array(FFT_SIZE),
       freqL: new Float32Array(FFT_SIZE / 2).fill(FFT_MIN_DB),
       freqR: new Float32Array(FFT_SIZE / 2).fill(FFT_MIN_DB),
       peakHold: new Float32Array(FFT_SIZE / 2).fill(FFT_MIN_DB),
+      fftSize: SPECTRUM_FFT_SIZE,
+      freqBinCount: SPECTRUM_FFT_SIZE / 2,
       triggerOffset: 0,
       triggered: false,
       sampleRate: 48000,
@@ -1494,7 +1630,7 @@
 
     let width = 0;
     let height = 0;
-    let dpr = 1;
+    const dpr = 1;
     let wasHighlighted = false;
     let lastTriggerOffset = 0;
     let lastTriggered = false;
@@ -1514,17 +1650,24 @@
     function pushHistoryFrame(dt, timeChannels, freqChannels) {
       const slot = historyRing[historyWriteIdx];
       slot.valid = true;
-      slot.dt = Math.min(Math.max(dt, 4), 50);
+      slot.dt = Math.min(Math.max(dt, 0), 0.05);
       slot.timeL.set(timeChannels.left);
       slot.timeR.set(timeChannels.right);
       if (freqChannels) {
-        slot.freqL.set(freqChannels.left);
-        slot.freqR.set(freqChannels.right);
+        const bc = Math.min(freqChannels.left.length, slot.freqL.length);
+        slot.freqL.set(freqChannels.left.subarray(0, bc), 0);
+        slot.freqR.set(freqChannels.right.subarray(0, bc), 0);
+        slot.fftSize = freqChannels.fftSize || bc * 2;
+        slot.freqBinCount = bc;
       } else {
-        slot.freqL.fill(FFT_MIN_DB);
-        slot.freqR.fill(FFT_MIN_DB);
+        const bc = SPECTRUM_FFT_SIZE / 2;
+        slot.freqL.fill(FFT_MIN_DB, 0, bc);
+        slot.freqR.fill(FFT_MIN_DB, 0, bc);
+        slot.fftSize = SPECTRUM_FFT_SIZE;
+        slot.freqBinCount = bc;
       }
-      slot.peakHold.set(peakHoldDb);
+      const pbc = Math.min(peakHoldDb.length, slot.peakHold.length);
+      slot.peakHold.set(peakHoldDb.subarray(0, pbc), 0);
       slot.triggerOffset = lastTriggerOffset;
       slot.triggered = lastTriggered;
       slot.sampleRate = AudioEngine.getSampleRate();
@@ -1540,13 +1683,15 @@
       for (let k = 0; k < historyCount; k++) {
         const slot = historyRing[(oldestIdx + k) % HISTORY_SIZE];
         if (!slot.valid) continue;
+        const bc = slot.freqBinCount;
         out.push({
           dt: slot.dt,
           timeL: new Float32Array(slot.timeL),
           timeR: new Float32Array(slot.timeR),
-          freqL: new Float32Array(slot.freqL),
-          freqR: new Float32Array(slot.freqR),
-          peakHold: new Float32Array(slot.peakHold),
+          freqL: new Float32Array(slot.freqL.subarray(0, bc)),
+          freqR: new Float32Array(slot.freqR.subarray(0, bc)),
+          peakHold: new Float32Array(slot.peakHold.subarray(0, bc)),
+          fftSize: slot.fftSize,
           triggerOffset: slot.triggerOffset,
           triggered: slot.triggered,
           sampleRate: slot.sampleRate,
@@ -1559,42 +1704,63 @@
       return { offset: lastTriggerOffset, triggered: lastTriggered };
     }
 
+    function applyPersistenceFade(effectiveFadeAlpha, currentAccum, y, h) {
+      const combined = 1 - (1 - currentAccum) * (1 - effectiveFadeAlpha);
+      if (effectiveFadeAlpha >= FADE_MIN_STEP || combined >= FADE_MIN_STEP) {
+        mainCtx.globalCompositeOperation = 'source-over';
+        mainCtx.shadowBlur = 0;
+        mainCtx.globalAlpha = 1;
+        mainCtx.fillStyle = `rgba(6, 18, 10, ${combined.toFixed(4)})`;
+        mainCtx.fillRect(0, y, width, h);
+        return 0;
+      }
+      return combined;
+    }
+
+    function clearMainRegion(y, h) {
+      mainCtx.globalCompositeOperation = 'source-over';
+      mainCtx.shadowBlur = 0;
+      mainCtx.globalAlpha = 1;
+      mainCtx.fillStyle = cachedBgGrad || CANVAS_BG_HEX;
+      mainCtx.fillRect(0, y, width, h);
+    }
+
     function clearPhosphor() {
       if (width === 0 || height === 0) return;
-      pCtx.save();
-      pCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      pCtx.globalCompositeOperation = 'source-over';
-      pCtx.shadowBlur = 0;
-      pCtx.globalAlpha = 1;
-      pCtx.fillStyle = PHOSPHOR_BG_SOLID;
-      pCtx.fillRect(0, 0, width, height);
-      pCtx.restore();
+      fadeAccum = 0;
+      mainCtx.save();
+      mainCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      clearMainRegion(0, height);
+      mainCtx.restore();
     }
 
     function resize() {
       const rect = dom.viewport.getBoundingClientRect();
-      const nextW = Math.max(100, Math.floor(rect.width));
-      const nextH = Math.max(100, Math.floor(rect.height));
-      const nextDpr = Math.min(window.devicePixelRatio || 1, 3);
+      width = Math.max(100, Math.floor(rect.width));
+      height = Math.max(100, Math.floor(rect.height));
 
-      width = nextW;
-      height = nextH;
-      dpr = nextDpr;
+      mainCanvas.width = width;
+      mainCanvas.height = height;
+      graticuleCanvas.width = width;
+      graticuleCanvas.height = height;
 
-      const pixelW = Math.round(width * dpr);
-      const pixelH = Math.round(height * dpr);
+      mainCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      graticuleCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      pCanvas.width = pixelW;
-      pCanvas.height = pixelH;
-      oCanvas.width = pixelW;
-      oCanvas.height = pixelH;
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const rOuter = Math.max(1, Math.hypot(cx, cy));
+      cachedBgGrad = mainCtx.createRadialGradient(cx, cy, 0, cx, cy, rOuter);
+      cachedBgGrad.addColorStop(0, '#0a1d11');
+      cachedBgGrad.addColorStop(0.55, '#06130b');
+      cachedBgGrad.addColorStop(1, '#030805');
 
-      pCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      oCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      cachedFftGrad = null;
+      cachedFftGradKey = '';
 
       clearPhosphor();
       drawOverlay(performance.now());
-      if (state.hold && frozenHistory && frozenHistory.length) {
+      if (state.hold && (frozenHistory || frozenRoll)) {
         redrawFrozen();
       }
     }
@@ -1627,58 +1793,58 @@
       const centerX = width / 2;
       const centerY = top + regionH / 2;
 
-      oCtx.save();
-      oCtx.beginPath();
-      oCtx.rect(0, top, width, regionH);
-      oCtx.clip();
+      graticuleCtx.save();
+      graticuleCtx.beginPath();
+      graticuleCtx.rect(0, top, width, regionH);
+      graticuleCtx.clip();
 
-      oCtx.lineWidth = 1;
-      oCtx.strokeStyle = 'rgba(80, 210, 115, 0.17)';
-      oCtx.beginPath();
+      graticuleCtx.lineWidth = 1;
+      graticuleCtx.strokeStyle = 'rgba(65, 210, 105, 0.18)';
+      graticuleCtx.beginPath();
       for (let i = 1; i < DIVS_X; i++) {
         if (i === DIVS_X / 2) continue;
         const x = Math.floor(i * divW) + 0.5;
-        oCtx.moveTo(x, top);
-        oCtx.lineTo(x, top + regionH);
+        graticuleCtx.moveTo(x, top);
+        graticuleCtx.lineTo(x, top + regionH);
       }
       for (let j = 1; j < DIVS_Y; j++) {
         if (j === DIVS_Y / 2) continue;
         const y = Math.floor(top + j * divH) + 0.5;
-        oCtx.moveTo(0, y);
-        oCtx.lineTo(width, y);
+        graticuleCtx.moveTo(0, y);
+        graticuleCtx.lineTo(width, y);
       }
-      oCtx.stroke();
+      graticuleCtx.stroke();
 
       const cx = Math.floor(centerX) + 0.5;
       const cy = Math.floor(centerY) + 0.5;
-      oCtx.strokeStyle = 'rgba(110, 235, 140, 0.30)';
-      oCtx.beginPath();
-      oCtx.moveTo(cx, top);
-      oCtx.lineTo(cx, top + regionH);
-      oCtx.moveTo(0, cy);
-      oCtx.lineTo(width, cy);
-      oCtx.stroke();
+      graticuleCtx.strokeStyle = 'rgba(85, 230, 125, 0.34)';
+      graticuleCtx.beginPath();
+      graticuleCtx.moveTo(cx, top);
+      graticuleCtx.lineTo(cx, top + regionH);
+      graticuleCtx.moveTo(0, cy);
+      graticuleCtx.lineTo(width, cy);
+      graticuleCtx.stroke();
 
-      oCtx.strokeStyle = 'rgba(110, 235, 140, 0.34)';
-      oCtx.beginPath();
+      graticuleCtx.strokeStyle = 'rgba(85, 230, 125, 0.38)';
+      graticuleCtx.beginPath();
       const subX = divW / 5;
       for (let k = 1; k < DIVS_X * 5; k++) {
         if (k % 5 === 0) continue;
         const x = Math.floor(k * subX) + 0.5;
-        oCtx.moveTo(x, cy - 3.5);
-        oCtx.lineTo(x, cy + 3.5);
+        graticuleCtx.moveTo(x, cy - 3.5);
+        graticuleCtx.lineTo(x, cy + 3.5);
       }
       const subY = divH / 5;
       for (let k = 1; k < DIVS_Y * 5; k++) {
         if (k % 5 === 0) continue;
         const y = Math.floor(top + k * subY) + 0.5;
-        oCtx.moveTo(cx - 3.5, y);
-        oCtx.lineTo(cx + 3.5, y);
+        graticuleCtx.moveTo(cx - 3.5, y);
+        graticuleCtx.lineTo(cx + 3.5, y);
       }
-      oCtx.stroke();
+      graticuleCtx.stroke();
 
-      oCtx.strokeStyle = 'rgba(80, 210, 115, 0.14)';
-      oCtx.strokeRect(0.5, top + 0.5, width - 1, regionH - 1);
+      graticuleCtx.strokeStyle = 'rgba(80, 210, 115, 0.14)';
+      graticuleCtx.strokeRect(0.5, top + 0.5, width - 1, regionH - 1);
 
       const isDual = state.channelView === 'dual';
       const showCh1 = state.channelView === 'ch1' || isDual;
@@ -1687,38 +1853,38 @@
       const ch2BaseY = centerY - state.vPosCh2 * divH;
 
       // Subtle dashed 0V reference baselines for active channels
-      oCtx.setLineDash([2, 6]);
+      graticuleCtx.setLineDash([2, 6]);
       if (showCh1 && Math.abs(state.vPosCh1) > 0.05) {
-        oCtx.strokeStyle = 'rgba(45, 255, 87, 0.16)';
-        oCtx.beginPath();
-        oCtx.moveTo(0, Math.floor(ch1BaseY) + 0.5);
-        oCtx.lineTo(width, Math.floor(ch1BaseY) + 0.5);
-        oCtx.stroke();
+        graticuleCtx.strokeStyle = 'rgba(45, 255, 87, 0.16)';
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(0, Math.floor(ch1BaseY) + 0.5);
+        graticuleCtx.lineTo(width, Math.floor(ch1BaseY) + 0.5);
+        graticuleCtx.stroke();
       }
       if (showCh2 && Math.abs(state.vPosCh2) > 0.05) {
-        oCtx.strokeStyle = 'rgba(76, 247, 200, 0.16)';
-        oCtx.beginPath();
-        oCtx.moveTo(0, Math.floor(ch2BaseY) + 0.5);
-        oCtx.lineTo(width, Math.floor(ch2BaseY) + 0.5);
-        oCtx.stroke();
+        graticuleCtx.strokeStyle = 'rgba(76, 247, 200, 0.16)';
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(0, Math.floor(ch2BaseY) + 0.5);
+        graticuleCtx.lineTo(width, Math.floor(ch2BaseY) + 0.5);
+        graticuleCtx.stroke();
       }
-      oCtx.setLineDash([]);
+      graticuleCtx.setLineDash([]);
 
       // Left-edge channel 0V ground reference arrows ("1▶" green, "2▶" turquoise)
-      oCtx.font = '700 10px "Cascadia Mono", Consolas, monospace';
-      oCtx.textBaseline = 'middle';
-      oCtx.textAlign = 'left';
+      graticuleCtx.font = '700 10px "Cascadia Mono", Consolas, monospace';
+      graticuleCtx.textBaseline = 'middle';
+      graticuleCtx.textAlign = 'left';
 
       const drawLeftMarker = (label, baseY, color) => {
         const my = Math.max(top + 9, Math.min(top + regionH - 9, baseY));
-        oCtx.fillStyle = color;
-        oCtx.fillText(label, 3, my);
-        oCtx.beginPath();
-        oCtx.moveTo(12, my - 4);
-        oCtx.lineTo(19, my);
-        oCtx.lineTo(12, my + 4);
-        oCtx.closePath();
-        oCtx.fill();
+        graticuleCtx.fillStyle = color;
+        graticuleCtx.fillText(label, 3, my);
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(12, my - 4);
+        graticuleCtx.lineTo(19, my);
+        graticuleCtx.lineTo(12, my + 4);
+        graticuleCtx.closePath();
+        graticuleCtx.fill();
       };
 
       if (showCh1) drawLeftMarker('1', ch1BaseY, 'rgba(45, 255, 87, 0.92)');
@@ -1730,21 +1896,21 @@
       if (!rollActive) {
         const trigX = Math.max(6, Math.min(width - 6, ((5.0 + state.hPos) / DIVS_X) * width));
         if (hPosHighlighted) {
-          oCtx.strokeStyle = 'rgba(255, 200, 70, 0.35)';
-          oCtx.setLineDash([4, 4]);
-          oCtx.beginPath();
-          oCtx.moveTo(Math.floor(trigX) + 0.5, top + 8);
-          oCtx.lineTo(Math.floor(trigX) + 0.5, top + regionH);
-          oCtx.stroke();
-          oCtx.setLineDash([]);
+          graticuleCtx.strokeStyle = 'rgba(255, 200, 70, 0.35)';
+          graticuleCtx.setLineDash([4, 4]);
+          graticuleCtx.beginPath();
+          graticuleCtx.moveTo(Math.floor(trigX) + 0.5, top + 8);
+          graticuleCtx.lineTo(Math.floor(trigX) + 0.5, top + regionH);
+          graticuleCtx.stroke();
+          graticuleCtx.setLineDash([]);
         }
-        oCtx.fillStyle = hPosHighlighted ? 'rgba(255, 212, 92, 0.98)' : 'rgba(255, 202, 74, 0.80)';
-        oCtx.beginPath();
-        oCtx.moveTo(trigX - 5, top + 1);
-        oCtx.lineTo(trigX + 5, top + 1);
-        oCtx.lineTo(trigX, top + 9);
-        oCtx.closePath();
-        oCtx.fill();
+        graticuleCtx.fillStyle = hPosHighlighted ? 'rgba(255, 212, 92, 0.98)' : 'rgba(255, 202, 74, 0.80)';
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(trigX - 5, top + 1);
+        graticuleCtx.lineTo(trigX + 5, top + 1);
+        graticuleCtx.lineTo(trigX, top + 9);
+        graticuleCtx.closePath();
+        graticuleCtx.fill();
       }
 
       // Trigger Level reference line (anchored to CH1 in CH1/DUAL, CH2 in CH2)
@@ -1760,44 +1926,44 @@
         const lineY = Math.floor(rawY) + 0.5;
 
         if (onScreen) {
-          oCtx.strokeStyle = `rgba(255, 200, 70, ${now < state.triggerHighlightUntil ? 0.85 : 0.34})`;
-          oCtx.lineWidth = now < state.triggerHighlightUntil ? 1.25 : 1;
-          oCtx.setLineDash([5, 5]);
-          oCtx.beginPath();
-          oCtx.moveTo(22, lineY);
-          oCtx.lineTo(width - 13, lineY);
-          oCtx.stroke();
-          oCtx.setLineDash([]);
+          graticuleCtx.strokeStyle = `rgba(255, 200, 70, ${now < state.triggerHighlightUntil ? 0.85 : 0.34})`;
+          graticuleCtx.lineWidth = now < state.triggerHighlightUntil ? 1.25 : 1;
+          graticuleCtx.setLineDash([5, 5]);
+          graticuleCtx.beginPath();
+          graticuleCtx.moveTo(22, lineY);
+          graticuleCtx.lineTo(width - 13, lineY);
+          graticuleCtx.stroke();
+          graticuleCtx.setLineDash([]);
         }
 
         // Right-edge amber trigger arrow (avoids colliding with left-edge 1▶ / 2▶ markers)
-        oCtx.fillStyle = `rgba(255, 202, 74, ${now < state.triggerHighlightUntil ? 0.95 : 0.78})`;
-        oCtx.beginPath();
-        oCtx.moveTo(width - 1, markerY - 5);
-        oCtx.lineTo(width - 11, markerY);
-        oCtx.lineTo(width - 1, markerY + 5);
-        oCtx.closePath();
-        oCtx.fill();
+        graticuleCtx.fillStyle = `rgba(255, 202, 74, ${now < state.triggerHighlightUntil ? 0.95 : 0.78})`;
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(width - 1, markerY - 5);
+        graticuleCtx.lineTo(width - 11, markerY);
+        graticuleCtx.lineTo(width - 1, markerY + 5);
+        graticuleCtx.closePath();
+        graticuleCtx.fill();
 
         if (now < state.triggerHighlightUntil || !onScreen) {
           const trigLabel = state.channelView === 'ch2' ? 'CH2' : 'CH1';
           const tag = `TRIG ${trigLabel} ${formatTrigger(state.triggerLevel)}`;
-          oCtx.font = '600 11px "Cascadia Mono", Consolas, monospace';
-          const textW = oCtx.measureText(tag).width;
+          graticuleCtx.font = '600 11px "Cascadia Mono", Consolas, monospace';
+          const textW = graticuleCtx.measureText(tag).width;
           const boxX = width - textW - 26;
           const boxY = Math.max(top + 8, Math.min(top + regionH - 22, markerY - 9));
-          oCtx.fillStyle = 'rgba(10, 14, 10, 0.84)';
-          oCtx.fillRect(boxX, boxY, textW + 10, 18);
-          oCtx.strokeStyle = 'rgba(255, 200, 70, 0.55)';
-          oCtx.strokeRect(boxX + 0.5, boxY + 0.5, textW + 9, 17);
-          oCtx.fillStyle = '#ffd670';
-          oCtx.textAlign = 'left';
-          oCtx.textBaseline = 'middle';
-          oCtx.fillText(tag, boxX + 5, boxY + 9.5);
+          graticuleCtx.fillStyle = 'rgba(10, 14, 10, 0.84)';
+          graticuleCtx.fillRect(boxX, boxY, textW + 10, 18);
+          graticuleCtx.strokeStyle = 'rgba(255, 200, 70, 0.55)';
+          graticuleCtx.strokeRect(boxX + 0.5, boxY + 0.5, textW + 9, 17);
+          graticuleCtx.fillStyle = '#ffd670';
+          graticuleCtx.textAlign = 'left';
+          graticuleCtx.textBaseline = 'middle';
+          graticuleCtx.fillText(tag, boxX + 5, boxY + 9.5);
         }
       }
 
-      oCtx.restore();
+      graticuleCtx.restore();
     }
 
     function drawXYOverlay() {
@@ -1807,144 +1973,154 @@
       const cy = height / 2;
       const step = size / DIVS_Y;
 
-      oCtx.save();
-      oCtx.lineWidth = 1;
+      graticuleCtx.save();
+      graticuleCtx.lineWidth = 1;
 
-      oCtx.strokeStyle = 'rgba(80, 210, 115, 0.14)';
-      oCtx.beginPath();
+      graticuleCtx.strokeStyle = 'rgba(65, 210, 105, 0.18)';
+      graticuleCtx.beginPath();
       for (let i = -4; i <= 4; i++) {
         if (i === 0) continue;
         const x = Math.floor(cx + i * step) + 0.5;
         const y = Math.floor(cy + i * step) + 0.5;
-        oCtx.moveTo(x, cy - half);
-        oCtx.lineTo(x, cy + half);
-        oCtx.moveTo(cx - half, y);
-        oCtx.lineTo(cx + half, y);
+        graticuleCtx.moveTo(x, cy - half);
+        graticuleCtx.lineTo(x, cy + half);
+        graticuleCtx.moveTo(cx - half, y);
+        graticuleCtx.lineTo(cx + half, y);
       }
-      oCtx.stroke();
+      graticuleCtx.stroke();
 
-      oCtx.strokeStyle = 'rgba(110, 235, 140, 0.22)';
-      oCtx.beginPath();
-      oCtx.arc(cx, cy, half * 0.5, 0, Math.PI * 2);
-      oCtx.stroke();
+      graticuleCtx.strokeStyle = 'rgba(65, 210, 105, 0.24)';
+      graticuleCtx.beginPath();
+      graticuleCtx.arc(cx, cy, half * 0.5, 0, Math.PI * 2);
+      graticuleCtx.stroke();
 
-      oCtx.strokeStyle = 'rgba(110, 235, 140, 0.28)';
-      oCtx.beginPath();
-      oCtx.arc(cx, cy, half, 0, Math.PI * 2);
-      oCtx.stroke();
+      graticuleCtx.strokeStyle = 'rgba(85, 230, 125, 0.34)';
+      graticuleCtx.beginPath();
+      graticuleCtx.arc(cx, cy, half, 0, Math.PI * 2);
+      graticuleCtx.stroke();
 
-      oCtx.strokeStyle = 'rgba(80, 210, 115, 0.16)';
-      oCtx.setLineDash([4, 6]);
-      oCtx.beginPath();
-      oCtx.moveTo(cx - half, cy + half);
-      oCtx.lineTo(cx + half, cy - half);
-      oCtx.moveTo(cx - half, cy - half);
-      oCtx.lineTo(cx + half, cy + half);
-      oCtx.stroke();
-      oCtx.setLineDash([]);
+      graticuleCtx.strokeStyle = 'rgba(65, 210, 105, 0.18)';
+      graticuleCtx.setLineDash([4, 6]);
+      graticuleCtx.beginPath();
+      graticuleCtx.moveTo(cx - half, cy + half);
+      graticuleCtx.lineTo(cx + half, cy - half);
+      graticuleCtx.moveTo(cx - half, cy - half);
+      graticuleCtx.lineTo(cx + half, cy + half);
+      graticuleCtx.stroke();
+      graticuleCtx.setLineDash([]);
 
       const cxCrisp = Math.floor(cx) + 0.5;
       const cyCrisp = Math.floor(cy) + 0.5;
-      oCtx.strokeStyle = 'rgba(115, 240, 145, 0.36)';
-      oCtx.beginPath();
-      oCtx.moveTo(cxCrisp, cy - half);
-      oCtx.lineTo(cxCrisp, cy + half);
-      oCtx.moveTo(cx - half, cyCrisp);
-      oCtx.lineTo(cx + half, cyCrisp);
-      oCtx.stroke();
+      graticuleCtx.strokeStyle = 'rgba(85, 230, 125, 0.34)';
+      graticuleCtx.beginPath();
+      graticuleCtx.moveTo(cxCrisp, cy - half);
+      graticuleCtx.lineTo(cxCrisp, cy + half);
+      graticuleCtx.moveTo(cx - half, cyCrisp);
+      graticuleCtx.lineTo(cx + half, cyCrisp);
+      graticuleCtx.stroke();
 
       const sub = step / 5;
-      oCtx.beginPath();
+      graticuleCtx.beginPath();
       for (let k = -20; k <= 20; k++) {
         if (k % 5 === 0) continue;
         const px = Math.floor(cx + k * sub) + 0.5;
         const py = Math.floor(cy + k * sub) + 0.5;
-        oCtx.moveTo(px, cyCrisp - 3.5);
-        oCtx.lineTo(px, cyCrisp + 3.5);
-        oCtx.moveTo(cxCrisp - 3.5, py);
-        oCtx.lineTo(cxCrisp + 3.5, py);
+        graticuleCtx.moveTo(px, cyCrisp - 3.5);
+        graticuleCtx.lineTo(px, cyCrisp + 3.5);
+        graticuleCtx.moveTo(cxCrisp - 3.5, py);
+        graticuleCtx.lineTo(cxCrisp + 3.5, py);
       }
-      oCtx.stroke();
+      graticuleCtx.stroke();
 
-      oCtx.strokeStyle = 'rgba(90, 220, 125, 0.28)';
-      oCtx.strokeRect(
+      graticuleCtx.strokeStyle = 'rgba(90, 220, 125, 0.28)';
+      graticuleCtx.strokeRect(
         Math.floor(cx - half) + 0.5,
         Math.floor(cy - half) + 0.5,
         Math.round(size),
         Math.round(size)
       );
 
-      oCtx.font = '700 10px "Cascadia Mono", Consolas, monospace';
-      oCtx.fillStyle = 'rgba(110, 255, 145, 0.72)';
-      oCtx.textAlign = 'left';
-      oCtx.textBaseline = 'middle';
-      oCtx.fillText('Y (CH2)', cx + 8, cy - half + 12);
-      oCtx.textAlign = 'right';
-      oCtx.fillText('X (CH1)', cx + half - 6, cy - 10);
+      graticuleCtx.font = '700 10px "Cascadia Mono", Consolas, monospace';
+      graticuleCtx.fillStyle = 'rgba(110, 255, 145, 0.72)';
+      graticuleCtx.textAlign = 'left';
+      graticuleCtx.textBaseline = 'middle';
+      graticuleCtx.fillText('Y (CH2)', cx + 8, cy - half + 12);
+      graticuleCtx.textAlign = 'right';
+      graticuleCtx.fillText('X (CH1)', cx + half - 6, cy - 10);
 
-      oCtx.restore();
+      graticuleCtx.restore();
     }
 
     function drawFFTOverlay(top, regionH) {
       const box = getFftBounds(top, regionH);
 
-      oCtx.save();
-      oCtx.lineWidth = 1;
-      oCtx.font = '600 10px "Cascadia Mono", Consolas, monospace';
+      graticuleCtx.save();
+      graticuleCtx.lineWidth = 1;
+      graticuleCtx.font = '600 10px "Cascadia Mono", Consolas, monospace';
 
-      oCtx.textAlign = 'right';
-      oCtx.textBaseline = 'middle';
+      graticuleCtx.textAlign = 'right';
+      graticuleCtx.textBaseline = 'middle';
       FFT_DB_TICKS.forEach((db) => {
         const y = Math.floor(dbToY(db, box.top, box.h)) + 0.5;
-        oCtx.strokeStyle = db === 0 || db === -100
-          ? 'rgba(110, 235, 140, 0.28)'
-          : 'rgba(80, 210, 115, 0.14)';
-        oCtx.beginPath();
-        oCtx.moveTo(box.left, y);
-        oCtx.lineTo(box.left + box.w, y);
-        oCtx.stroke();
+        graticuleCtx.strokeStyle = db === 0 || db === -100
+          ? 'rgba(85, 230, 125, 0.34)'
+          : 'rgba(65, 210, 105, 0.18)';
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(box.left, y);
+        graticuleCtx.lineTo(box.left + box.w, y);
+        graticuleCtx.stroke();
 
-        oCtx.fillStyle = 'rgba(110, 235, 140, 0.65)';
-        oCtx.fillText(`${db} dB`, box.left - 5, y);
+        graticuleCtx.fillStyle = 'rgba(110, 235, 140, 0.65)';
+        graticuleCtx.fillText(`${db} dB`, box.left - 5, y);
       });
 
-      oCtx.textAlign = 'center';
-      oCtx.textBaseline = 'top';
+      graticuleCtx.textAlign = 'center';
+      graticuleCtx.textBaseline = 'top';
       FFT_GRID_FREQS.forEach((freq, idx) => {
         const x = Math.floor(freqToX(freq, box.left, box.w)) + 0.5;
         const isDecade = freq === 100 || freq === 1000 || freq === 10000;
-        oCtx.strokeStyle = isDecade
-          ? 'rgba(110, 235, 140, 0.24)'
-          : 'rgba(80, 210, 115, 0.13)';
-        oCtx.beginPath();
-        oCtx.moveTo(x, box.top);
-        oCtx.lineTo(x, box.top + box.h);
-        oCtx.stroke();
+        graticuleCtx.strokeStyle = isDecade
+          ? 'rgba(85, 230, 125, 0.34)'
+          : 'rgba(65, 210, 105, 0.18)';
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(x, box.top);
+        graticuleCtx.lineTo(x, box.top + box.h);
+        graticuleCtx.stroke();
 
-        oCtx.fillStyle = 'rgba(110, 235, 140, 0.72)';
-        oCtx.fillText(FFT_GRID_LABELS[idx], x, box.top + box.h + 5);
+        graticuleCtx.fillStyle = 'rgba(110, 235, 140, 0.72)';
+        graticuleCtx.fillText(FFT_GRID_LABELS[idx], x, box.top + box.h + 5);
       });
 
-      oCtx.strokeStyle = 'rgba(90, 220, 125, 0.28)';
-      oCtx.strokeRect(
+      graticuleCtx.strokeStyle = 'rgba(90, 220, 125, 0.28)';
+      graticuleCtx.strokeRect(
         Math.floor(box.left) + 0.5,
         Math.floor(box.top) + 0.5,
         Math.round(box.w),
         Math.round(box.h)
       );
 
-      oCtx.textAlign = 'right';
-      oCtx.textBaseline = 'bottom';
-      oCtx.fillStyle = 'rgba(110, 255, 145, 0.5)';
-      oCtx.fillText('FFT LOG 20 Hz – 20 kHz', box.left + box.w, box.top - 3);
+      graticuleCtx.textAlign = 'right';
+      graticuleCtx.textBaseline = 'bottom';
+      graticuleCtx.fillStyle = 'rgba(110, 255, 145, 0.5)';
+      graticuleCtx.fillText('FFT LOG 20 Hz – 20 kHz', box.left + box.w, box.top - 3);
 
-      oCtx.restore();
+      graticuleCtx.restore();
     }
 
     function drawOverlay(now) {
       if (width === 0 || height === 0) return;
-      oCtx.clearRect(0, 0, width, height);
+      graticuleCtx.clearRect(0, 0, width, height);
       wasHighlighted = false;
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const rOuter = Math.max(1, Math.hypot(cx, cy));
+      cachedBgGrad = mainCtx.createRadialGradient(cx, cy, 0, cx, cy, rOuter);
+      cachedBgGrad.addColorStop(0, '#0a1d11');
+      cachedBgGrad.addColorStop(0.55, '#06130b');
+      cachedBgGrad.addColorStop(1, '#030805');
+
+      cachedFftGrad = null;
+      cachedFftGradKey = '';
 
       if (state.displayMode === 'yt') {
         drawYTOverlay(0, height, now);
@@ -1957,15 +2133,25 @@
         drawYTOverlay(0, splitY, now);
         drawFFTOverlay(splitY, height - splitY);
 
-        oCtx.save();
-        oCtx.strokeStyle = 'rgba(100, 230, 135, 0.55)';
-        oCtx.lineWidth = 1;
-        oCtx.beginPath();
-        oCtx.moveTo(0, splitY + 0.5);
-        oCtx.lineTo(width, splitY + 0.5);
-        oCtx.stroke();
-        oCtx.restore();
+        graticuleCtx.save();
+        graticuleCtx.strokeStyle = 'rgba(100, 230, 135, 0.55)';
+        graticuleCtx.lineWidth = 1;
+        graticuleCtx.beginPath();
+        graticuleCtx.moveTo(0, splitY + 0.5);
+        graticuleCtx.lineTo(width, splitY + 0.5);
+        graticuleCtx.stroke();
+        graticuleCtx.restore();
       }
+    }
+
+    let decimCap = 0;
+    let decimTop = new Float32Array(0);
+    let decimBot = new Float32Array(0);
+    function ensureDecimCapacity(cols) {
+      if (cols <= decimCap) return;
+      decimCap = cols;
+      decimTop = new Float32Array(cols);
+      decimBot = new Float32Array(cols);
     }
 
     function strokeBeam(data, drawStartOffset, baseY, samplesToDisplay, pxPerVolt, colors) {
@@ -1976,7 +2162,117 @@
       if (count < 2) return;
 
       const useCatmullRom = TIMEBASE_STEPS[state.timebaseIndex] <= 0.2 || samplesToDisplay < 120;
-      const path = new Path2D();
+      const inten = state.intensity / 100;
+
+      mainCtx.shadowBlur = 0;
+
+      if (!useCatmullRom && samplesToDisplay > width * 2) {
+        // GPU-friendly min-max envelope rects (capped <= 960 cols, matching ROLL's 180 FPS fast path)
+        const cols = Math.max(60, Math.min(960, Math.floor(width / 1.8)));
+        ensureDecimCapacity(cols);
+        const colStep = width / cols;
+        let prevYTop = 0;
+        let prevYBot = 0;
+        for (let col = 0; col < cols; col++) {
+          const s0 = Math.max(startIdx, Math.min(len - 1, Math.floor(drawStartOffset + (col / cols) * samplesToDisplay)));
+          const s1 = Math.max(s0 + 1, Math.min(len, Math.ceil(drawStartOffset + ((col + 1) / cols) * samplesToDisplay)));
+          let minVal = data[s0];
+          let maxVal = minVal;
+          for (let i = s0 + 1; i < s1; i++) {
+            const v = data[i];
+            if (v < minVal) minVal = v;
+            if (v > maxVal) maxVal = v;
+          }
+          let yTop = baseY - maxVal * pxPerVolt;
+          let yBot = baseY - minVal * pxPerVolt;
+          if (col > 0) {
+            if (yTop > prevYBot) yTop = prevYBot;
+            if (yBot < prevYTop) yBot = prevYTop;
+          }
+          prevYTop = yTop;
+          prevYBot = yBot;
+          decimTop[col] = yTop;
+          decimBot[col] = yBot;
+        }
+
+        mainCtx.globalCompositeOperation = 'source-over';
+        // Pass 1: Natural green CRT halo along lightweight ~220-pt outer rims
+        const haloStep = Math.max(1, Math.floor(cols / 220));
+        mainCtx.beginPath();
+        for (let col = 0; col < cols; col += haloStep) {
+          const endCol = Math.min(cols, col + haloStep);
+          let yMin = decimTop[col];
+          for (let k = col + 1; k < endCol; k++) {
+            if (decimTop[k] < yMin) yMin = decimTop[k];
+          }
+          const xMid = (col + (endCol - col) * 0.5) * colStep;
+          if (col === 0) mainCtx.moveTo(xMid, yMin);
+          else mainCtx.lineTo(xMid, yMin);
+        }
+        for (let col = 0; col < cols; col += haloStep) {
+          const endCol = Math.min(cols, col + haloStep);
+          let yMax = decimBot[col];
+          for (let k = col + 1; k < endCol; k++) {
+            if (decimBot[k] > yMax) yMax = decimBot[k];
+          }
+          const xMid = (col + (endCol - col) * 0.5) * colStep;
+          if (col === 0) mainCtx.moveTo(xMid, yMax);
+          else mainCtx.lineTo(xMid, yMax);
+        }
+        mainCtx.lineJoin = 'bevel';
+        mainCtx.lineCap = 'butt';
+        mainCtx.shadowColor = colors.shadowColor;
+        mainCtx.shadowBlur = Math.round(14 * inten);
+        mainCtx.strokeStyle = colors.haloStroke;
+        mainCtx.lineWidth = 2.0;
+        mainCtx.globalAlpha = 0.85;
+        mainCtx.stroke();
+
+        // Pass 2: Natural translucent green phosphor envelope interior (shadowBlur = 0)
+        mainCtx.shadowBlur = 0;
+        mainCtx.fillStyle = `rgba(${colors.rgb}, ${(0.22 + inten * 0.24).toFixed(3)})`;
+        mainCtx.globalAlpha = 1;
+        for (let col = 0; col < cols; col++) {
+          const x0 = Math.floor(col * colStep);
+          const w = Math.max(1, Math.floor((col + 1) * colStep) - x0);
+          const yt = decimTop[col];
+          const span = decimBot[col] - yt;
+          if (span > 1.5) {
+            mainCtx.fillRect(x0, yt, w, span);
+          }
+        }
+
+        // Pass 3: Subtle light-green core rims (no white blowout)
+        mainCtx.fillStyle = colors.coreRgba;
+        for (let col = 0; col < cols; col++) {
+          const x0 = Math.floor(col * colStep);
+          const w = Math.max(1, Math.floor((col + 1) * colStep) - x0);
+          const yt = decimTop[col];
+          const yb = decimBot[col];
+          const span = yb - yt;
+          if (span <= 2.6) {
+            mainCtx.fillRect(x0, yt - 0.425, w, Math.max(0.85, span + 0.85));
+          } else {
+            const tPrev = col > 0 ? decimTop[col - 1] : yt;
+            const bPrev = col > 0 ? decimBot[col - 1] : yb;
+            const tLo = (yt < tPrev ? yt : tPrev) - 0.425;
+            const tHi = (yt > tPrev ? yt : tPrev) + 0.425;
+            const bLo = (yb < bPrev ? yb : bPrev) - 0.425;
+            const bHi = (yb > bPrev ? yb : bPrev) + 0.425;
+            if (tHi >= bLo) {
+              mainCtx.fillRect(x0, tLo, w, bHi - tLo);
+            } else {
+              mainCtx.fillRect(x0, tLo, w, tHi - tLo);
+              mainCtx.fillRect(x0, bLo, w, bHi - bLo);
+            }
+          }
+        }
+        mainCtx.shadowBlur = 0;
+        mainCtx.globalAlpha = 1;
+        return;
+      }
+
+      mainCtx.beginPath();
 
       if (useCatmullRom) {
         // Smooth cubic Catmull-Rom 4x oversampling for ultra-fast timebases (50–200 µs/div)
@@ -1998,48 +2294,48 @@
           const q3y = -0.0234375 * y0 + 0.2265625 * y1 + 0.8671875 * y2 - 0.0703125 * y3;
           const dx = x2 - x1;
 
-          if (k === 0) path.moveTo(x1, y1);
-          path.lineTo(x1 + dx * 0.25, q1y);
-          path.lineTo(x1 + dx * 0.50, q2y);
-          path.lineTo(x1 + dx * 0.75, q3y);
-          path.lineTo(x2, y2);
+          if (k === 0) mainCtx.moveTo(x1, y1);
+          mainCtx.lineTo(x1 + dx * 0.25, q1y);
+          mainCtx.lineTo(x1 + dx * 0.50, q2y);
+          mainCtx.lineTo(x1 + dx * 0.75, q3y);
+          mainCtx.lineTo(x2, y2);
         }
       } else {
         for (let k = 0; k < count; k++) {
           const x = ((k - frac) / samplesToDisplay) * width;
           const y = baseY - data[startIdx + k] * pxPerVolt;
           if (k === 0) {
-            path.moveTo(x, y);
+            mainCtx.moveTo(x, y);
           } else {
-            path.lineTo(x, y);
+            mainCtx.lineTo(x, y);
           }
         }
       }
 
-      const inten = state.intensity / 100;
-      pCtx.lineJoin = 'round';
-      pCtx.lineCap = 'round';
+      mainCtx.lineJoin = 'round';
+      mainCtx.lineCap = 'round';
+      mainCtx.globalAlpha = 1;
 
-      pCtx.strokeStyle = colors.halo;
-      pCtx.globalAlpha = 0.25 + inten * 0.65;
-      pCtx.lineWidth = 2.4 + inten * 2.6;
-      pCtx.shadowColor = colors.halo;
-      pCtx.shadowBlur = 6 + inten * 22;
-      pCtx.stroke(path);
+      mainCtx.globalCompositeOperation = 'source-over';
+      // Pass 1: Natural glowing green phosphor beam
+      mainCtx.shadowColor = colors.shadowColor;
+      mainCtx.shadowBlur = Math.round(14 * inten);
+      mainCtx.lineWidth = 2.0;
+      mainCtx.strokeStyle = colors.haloStroke;
+      mainCtx.globalAlpha = 1;
+      mainCtx.stroke();
 
-      pCtx.strokeStyle = colors.core;
-      pCtx.globalAlpha = 0.55 + inten * 0.45;
-      pCtx.lineWidth = 1.1 + inten * 0.9;
-      pCtx.shadowColor = colors.coreGlow;
-      pCtx.shadowBlur = 2 + inten * 6;
-      pCtx.stroke(path);
-
-      pCtx.shadowBlur = 0;
-      pCtx.globalAlpha = 1;
+      // Pass 2: Subtle light-green inner core (no white blowout)
+      mainCtx.shadowBlur = 0;
+      mainCtx.lineWidth = 0.85;
+      mainCtx.strokeStyle = colors.coreRgba;
+      mainCtx.globalAlpha = 1;
+      mainCtx.stroke();
     }
 
     const MAX_ROLL_COLS = 1024;
-    const rollColX = new Float32Array(MAX_ROLL_COLS);
+    const rollColX0 = new Float32Array(MAX_ROLL_COLS);
+    const rollColW = new Float32Array(MAX_ROLL_COLS);
     const rollColTop = new Float32Array(MAX_ROLL_COLS);
     const rollColBot = new Float32Array(MAX_ROLL_COLS);
 
@@ -2081,7 +2377,10 @@
         prevMin = cMin;
         prevMax = cMax;
 
-        rollColX[n] = ((c + 0.5) / numCols) * width;
+        const x0 = Math.floor((c / numCols) * width);
+        const x1 = Math.floor(((c + 1) / numCols) * width);
+        rollColX0[n] = x0;
+        rollColW[n] = Math.max(1, x1 - x0);
         rollColTop[n] = baseY - cMax * pxPerVolt;
         rollColBot[n] = baseY - cMin * pxPerVolt;
         n += 1;
@@ -2089,54 +2388,77 @@
 
       if (n < 2) return;
 
-      // Stage 1: Closed peak-detect phosphor envelope fill (top L->R, bottom R->L)
-      const envPath = new Path2D();
-      envPath.moveTo(rollColX[0], rollColTop[0]);
-      for (let i = 1; i < n; i++) {
-        envPath.lineTo(rollColX[i], rollColTop[i]);
-      }
-      for (let i = n - 1; i >= 0; i--) {
-        envPath.lineTo(rollColX[i], rollColBot[i]);
-      }
-      envPath.closePath();
-
-      // Stage 2: Separate smooth upper (colMax) and lower (colMin) rim traces — NO zigzag
-      const rimPath = new Path2D();
-      rimPath.moveTo(rollColX[0], rollColTop[0]);
-      for (let i = 1; i < n; i++) {
-        rimPath.lineTo(rollColX[i], rollColTop[i]);
-      }
-      rimPath.moveTo(rollColX[0], rollColBot[0]);
-      for (let i = 1; i < n; i++) {
-        rimPath.lineTo(rollColX[i], rollColBot[i]);
-      }
-
       const inten = state.intensity / 100;
 
-      pCtx.shadowBlur = 0;
-      pCtx.globalAlpha = 1;
-      pCtx.fillStyle = `rgba(${fillRgb}, ${(0.18 + inten * 0.18).toFixed(3)})`;
-      pCtx.fill(envPath);
+      mainCtx.globalCompositeOperation = 'source-over';
+      // Pass 1: Natural green CRT halo along lightweight ~220-pt outer rims
+      const haloStep = Math.max(1, Math.floor(n / 220));
+      mainCtx.beginPath();
+      for (let i = 0; i < n; i += haloStep) {
+        const endI = Math.min(n, i + haloStep);
+        let yMin = rollColTop[i];
+        for (let k = i + 1; k < endI; k++) {
+          if (rollColTop[k] < yMin) yMin = rollColTop[k];
+        }
+        const xMid = rollColX0[i] + rollColW[i] * 0.5;
+        if (i === 0) mainCtx.moveTo(xMid, yMin);
+        else mainCtx.lineTo(xMid, yMin);
+      }
+      for (let i = 0; i < n; i += haloStep) {
+        const endI = Math.min(n, i + haloStep);
+        let yMax = rollColBot[i];
+        for (let k = i + 1; k < endI; k++) {
+          if (rollColBot[k] > yMax) yMax = rollColBot[k];
+        }
+        const xMid = rollColX0[i] + rollColW[i] * 0.5;
+        if (i === 0) mainCtx.moveTo(xMid, yMax);
+        else mainCtx.lineTo(xMid, yMax);
+      }
+      mainCtx.lineJoin = 'bevel';
+      mainCtx.lineCap = 'butt';
+      mainCtx.shadowColor = colors.shadowColor;
+      mainCtx.shadowBlur = Math.round(14 * inten);
+      mainCtx.strokeStyle = colors.haloStroke;
+      mainCtx.lineWidth = 2.0;
+      mainCtx.globalAlpha = 0.85;
+      mainCtx.stroke();
 
-      pCtx.lineJoin = 'round';
-      pCtx.lineCap = 'round';
+      // Pass 2: Natural translucent green peak-detect envelope interior (shadowBlur = 0)
+      mainCtx.shadowBlur = 0;
+      mainCtx.fillStyle = `rgba(${fillRgb}, ${(0.22 + inten * 0.24).toFixed(3)})`;
+      mainCtx.globalAlpha = 1;
+      for (let i = 0; i < n; i++) {
+        const yt = rollColTop[i];
+        const span = rollColBot[i] - yt;
+        if (span > 1.5) {
+          mainCtx.fillRect(rollColX0[i], yt, rollColW[i], span);
+        }
+      }
 
-      pCtx.strokeStyle = colors.halo;
-      pCtx.globalAlpha = 0.28 + inten * 0.52;
-      pCtx.lineWidth = 1.8 + inten * 1.8;
-      pCtx.shadowColor = colors.halo;
-      pCtx.shadowBlur = 4 + inten * 12;
-      pCtx.stroke(rimPath);
+      // Pass 3: Subtle light-green core rims (no white blowout)
+      mainCtx.fillStyle = colors.coreRgba;
+      for (let i = 0; i < n; i++) {
+        const x0 = rollColX0[i];
+        const w = rollColW[i];
+        const tCur = rollColTop[i];
+        const bCur = rollColBot[i];
+        const tPrev = i > 0 ? rollColTop[i - 1] : tCur;
+        const bPrev = i > 0 ? rollColBot[i - 1] : bCur;
 
-      pCtx.strokeStyle = colors.core;
-      pCtx.globalAlpha = 0.55 + inten * 0.42;
-      pCtx.lineWidth = 0.9 + inten * 0.6;
-      pCtx.shadowColor = colors.coreGlow;
-      pCtx.shadowBlur = 1.5 + inten * 4;
-      pCtx.stroke(rimPath);
+        const tLo = (tCur < tPrev ? tCur : tPrev) - 0.425;
+        const tHi = (tCur > tPrev ? tCur : tPrev) + 0.425;
+        const bLo = (bCur < bPrev ? bCur : bPrev) - 0.425;
+        const bHi = (bCur > bPrev ? bCur : bPrev) + 0.425;
 
-      pCtx.shadowBlur = 0;
-      pCtx.globalAlpha = 1;
+        if (tHi >= bLo) {
+          mainCtx.fillRect(x0, tLo, w, bHi - tLo);
+        } else {
+          mainCtx.fillRect(x0, tLo, w, tHi - tLo);
+          mainCtx.fillRect(x0, bLo, w, bHi - bLo);
+        }
+      }
+      mainCtx.shadowBlur = 0;
+      mainCtx.globalAlpha = 1;
     }
 
     function renderRollRegion(top, regionH, rollSnap) {
@@ -2149,10 +2471,10 @@
       const ch1BaseY = centerY - state.vPosCh1 * divH;
       const ch2BaseY = centerY - state.vPosCh2 * divH;
 
-      pCtx.save();
-      pCtx.beginPath();
-      pCtx.rect(0, top, width, regionH);
-      pCtx.clip();
+      mainCtx.save();
+      mainCtx.beginPath();
+      mainCtx.rect(0, top, width, regionH);
+      mainCtx.clip();
 
       if (state.channelView === 'ch1') {
         strokeRollEnvelope(rollSnap.minL, rollSnap.maxL, rollSnap.writeIdx, rollSnap.count, windowMs, ch1BaseY, pxPerVolt, CH1_COLORS, '45, 255, 87');
@@ -2163,10 +2485,10 @@
         strokeRollEnvelope(rollSnap.minL, rollSnap.maxL, rollSnap.writeIdx, rollSnap.count, windowMs, ch1BaseY, pxPerVolt, CH1_COLORS, '45, 255, 87');
       }
 
-      pCtx.restore();
+      mainCtx.restore();
     }
 
-    function renderYTRegion(top, regionH, timeChannels, trigPeak, overrideTrigger, overrideSampleRate) {
+    function renderYTRegion(top, regionH, timeChannels, trigPeak, overrideTrigger, overrideSampleRate, now) {
       const timePerDivSec = TIMEBASE_STEPS[state.timebaseIndex] / 1000;
       const totalTimeSec = timePerDivSec * DIVS_X;
       const sampleRate = overrideSampleRate || AudioEngine.getSampleRate();
@@ -2181,12 +2503,12 @@
       const trigSource = state.channelView === 'ch2' ? timeChannels.right : timeChannels.left;
       const trigger =
         overrideTrigger ||
-        findLatestTriggerOffset(trigSource, state.triggerLevel, samplesToDisplay, trigPeak, leftMargin, rightMargin);
+        findLatestTriggerOffset(trigSource, state.triggerLevel, samplesToDisplay, trigPeak, leftMargin, rightMargin, sampleRate);
       lastTriggerOffset = trigger.offset;
       lastTriggered = trigger.triggered;
       if (trigger.triggered !== state.triggered) {
         state.triggered = trigger.triggered;
-        updateTriggerIndicators();
+        updateTriggerIndicators(false, now);
       }
 
       let drawStartOffset = trigger.triggered
@@ -2201,10 +2523,10 @@
       const ch1BaseY = centerY - state.vPosCh1 * divH;
       const ch2BaseY = centerY - state.vPosCh2 * divH;
 
-      pCtx.save();
-      pCtx.beginPath();
-      pCtx.rect(0, top, width, regionH);
-      pCtx.clip();
+      mainCtx.save();
+      mainCtx.beginPath();
+      mainCtx.rect(0, top, width, regionH);
+      mainCtx.clip();
 
       if (state.channelView === 'ch1') {
         strokeBeam(timeChannels.left, drawStartOffset, ch1BaseY, samplesToDisplay, pxPerVolt, CH1_COLORS);
@@ -2215,10 +2537,10 @@
         strokeBeam(timeChannels.left, drawStartOffset, ch1BaseY, samplesToDisplay, pxPerVolt, CH1_COLORS);
       }
 
-      pCtx.restore();
+      mainCtx.restore();
     }
 
-    /* Sharpened X-Y Renderer: additive 'lighter' phosphor + Catmull-Rom 4x + line/dots modes */
+    /* Sharpened X-Y Renderer: natural green phosphor (source-over) + Catmull-Rom 4x + line/dots modes */
     function renderXY(timeChannels) {
       const left = timeChannels.left;
       const right = timeChannels.right;
@@ -2235,7 +2557,8 @@
       const inten = state.intensity / 100;
       const useSmooth = state.xyAnalogSmooth;
 
-      pCtx.globalCompositeOperation = 'lighter';
+      mainCtx.globalCompositeOperation = 'source-over';
+      mainCtx.shadowBlur = 0;
       try {
         if (state.xyStyle === 'dots') {
           const slowDots = new Path2D();
@@ -2291,29 +2614,25 @@
             target.rect(q3x - r, q3y - r, sz, sz);
           }
 
-          pCtx.shadowBlur = 0;
-          pCtx.fillStyle = '#2dff57';
-          pCtx.globalAlpha = 0.05 + inten * 0.14;
-          pCtx.fill(fastDots);
+          mainCtx.shadowColor = '#22ff55';
+          mainCtx.shadowBlur = 0;
+          mainCtx.fillStyle = 'rgba(56, 255, 112, 0.22)';
+          mainCtx.globalAlpha = 1;
+          mainCtx.fill(fastDots);
 
-          pCtx.fillStyle = '#48ff72';
-          pCtx.globalAlpha = 0.10 + inten * 0.22;
-          pCtx.shadowColor = '#2dff57';
-          pCtx.shadowBlur = 2 + inten * 3;
-          pCtx.fill(midDots);
+          mainCtx.shadowBlur = Math.round(6 * inten);
+          mainCtx.fillStyle = 'rgba(56, 255, 112, 0.45)';
+          mainCtx.fill(midDots);
 
-          pCtx.fillStyle = '#2dff57';
-          pCtx.globalAlpha = 0.15 + inten * 0.28;
-          pCtx.shadowColor = '#2dff57';
-          pCtx.shadowBlur = 3 + inten * 6;
-          pCtx.fill(slowDots);
+          mainCtx.shadowBlur = Math.round(14 * inten);
+          mainCtx.fillStyle = 'rgba(56, 255, 112, 0.80)';
+          mainCtx.fill(slowDots);
 
-          pCtx.fillStyle = '#e0ffe7';
-          pCtx.globalAlpha = 0.22 + inten * 0.26;
-          pCtx.shadowBlur = 1 + inten * 2;
-          pCtx.fill(slowDots);
+          mainCtx.shadowBlur = 0;
+          mainCtx.fillStyle = 'rgba(185, 255, 205, 0.65)';
+          mainCtx.fill(slowDots);
         } else {
-          // Işın (Çizgi) — 4 velocity tiers + Catmull-Rom 4x oversampling
+          // Işın (Çizgi) — 4 velocity tiers + Catmull-Rom 4x oversampling directly on mainCanvas
           const verySlowPath = new Path2D();
           const slowPath = new Path2D();
           const midPath = new Path2D();
@@ -2328,7 +2647,6 @@
             const d12 = Math.hypot(x2 - x1, y2 - y1) / normDenom;
 
             if (d12 >= 0.45) {
-              // Blanking retrace / jump (ultra-faint, never spline-smoothed)
               jumpPath.moveTo(x1, y1);
               jumpPath.lineTo(x2, y2);
               continue;
@@ -2358,7 +2676,6 @@
             const d23 = Math.hypot(x3 - x2, y3 - y2) / normDenom;
 
             if (d01 >= 0.28 || d23 >= 0.28) {
-              // Endpoint near jump: avoid overshoot artifacts
               bucket.moveTo(x1, y1);
               bucket.lineTo(x2, y2);
               continue;
@@ -2379,65 +2696,120 @@
             bucket.lineTo(x2, y2);
           }
 
-          pCtx.lineJoin = 'round';
-          pCtx.lineCap = 'round';
+          mainCtx.lineJoin = 'round';
+          mainCtx.lineCap = 'round';
+          mainCtx.shadowColor = '#22ff55';
+          mainCtx.globalAlpha = 1;
 
-          // Ultra-fast blanking jump (barely perceptible, eliminates retrace lines)
-          pCtx.strokeStyle = '#2dff57';
-          pCtx.globalAlpha = 0.01 + inten * 0.02;
-          pCtx.lineWidth = 0.6;
-          pCtx.shadowBlur = 0;
-          pCtx.stroke(jumpPath);
+          mainCtx.shadowBlur = 0;
+          mainCtx.strokeStyle = `rgba(56, 255, 112, ${(0.04 * inten).toFixed(3)})`;
+          mainCtx.lineWidth = 0.65;
+          mainCtx.stroke(jumpPath);
 
-          // Fast transit
-          pCtx.strokeStyle = '#2dff57';
-          pCtx.globalAlpha = 0.025 + inten * 0.06;
-          pCtx.lineWidth = 0.6;
-          pCtx.shadowBlur = 0;
-          pCtx.stroke(fastPath);
+          mainCtx.strokeStyle = `rgba(56, 255, 112, ${(0.09 * inten).toFixed(3)})`;
+          mainCtx.lineWidth = 0.7;
+          mainCtx.stroke(fastPath);
 
-          // Medium sweep
-          pCtx.strokeStyle = '#2dff57';
-          pCtx.globalAlpha = 0.08 + inten * 0.15;
-          pCtx.lineWidth = 0.75;
-          pCtx.shadowColor = '#2dff57';
-          pCtx.shadowBlur = 2 + inten * 3;
-          pCtx.stroke(midPath);
+          mainCtx.shadowBlur = Math.round(5 * inten);
+          mainCtx.strokeStyle = 'rgba(56, 255, 112, 0.36)';
+          mainCtx.lineWidth = 1.0;
+          mainCtx.stroke(midPath);
 
-          // Slow beam (balanced halo + thin 0.65–0.90px core to avoid whiteout bloom)
-          pCtx.strokeStyle = '#2dff57';
-          pCtx.globalAlpha = 0.14 + inten * 0.22;
-          pCtx.lineWidth = 1.2 + inten * 0.9;
-          pCtx.shadowColor = '#2dff57';
-          pCtx.shadowBlur = 3 + inten * 7;
-          pCtx.stroke(slowPath);
+          mainCtx.shadowBlur = Math.round(10 * inten);
+          mainCtx.strokeStyle = 'rgba(56, 255, 112, 0.68)';
+          mainCtx.lineWidth = 1.6;
+          mainCtx.stroke(slowPath);
+          mainCtx.shadowBlur = 0;
+          mainCtx.strokeStyle = 'rgba(185, 255, 205, 0.50)';
+          mainCtx.lineWidth = 0.75;
+          mainCtx.stroke(slowPath);
 
-          pCtx.strokeStyle = '#d8ffe0';
-          pCtx.globalAlpha = 0.22 + inten * 0.28;
-          pCtx.lineWidth = 0.65 + inten * 0.25;
-          pCtx.shadowBlur = 1 + inten * 2;
-          pCtx.stroke(slowPath);
-
-          // Very slow / dwelling points (controlled neon halo + sharp 0.75–1.10px core)
-          pCtx.strokeStyle = '#2dff57';
-          pCtx.globalAlpha = 0.20 + inten * 0.28;
-          pCtx.lineWidth = 1.5 + inten * 1.1;
-          pCtx.shadowColor = '#2dff57';
-          pCtx.shadowBlur = 4 + inten * 10;
-          pCtx.stroke(verySlowPath);
-
-          pCtx.strokeStyle = '#e6ffec';
-          pCtx.globalAlpha = 0.32 + inten * 0.30;
-          pCtx.lineWidth = 0.75 + inten * 0.35;
-          pCtx.shadowColor = '#9dffb0';
-          pCtx.shadowBlur = 1.5 + inten * 2.5;
-          pCtx.stroke(verySlowPath);
+          mainCtx.shadowBlur = Math.round(14 * inten);
+          mainCtx.strokeStyle = 'rgba(56, 255, 112, 0.90)';
+          mainCtx.lineWidth = 2.0;
+          mainCtx.stroke(verySlowPath);
+          mainCtx.shadowBlur = 0;
+          mainCtx.strokeStyle = 'rgba(185, 255, 205, 0.65)';
+          mainCtx.lineWidth = 0.85;
+          mainCtx.stroke(verySlowPath);
         }
       } finally {
-        pCtx.globalCompositeOperation = 'source-over';
-        pCtx.shadowBlur = 0;
-        pCtx.globalAlpha = 1;
+        mainCtx.globalCompositeOperation = 'source-over';
+        mainCtx.shadowBlur = 0;
+        mainCtx.globalAlpha = 1;
       }
+    }
+
+    // Catmull-Rom (cardinal spline, tension = 0.35) in sparse bass region + direct lineTo in mid-highs
+    function traceCatmullHybridFft(ctx, xs, ys, count, smoothEndCount, minYClamp, maxYClamp, fillBaseY) {
+      ctx.beginPath();
+      if (count < 2) return false;
+
+      if (fillBaseY !== null) {
+        ctx.moveTo(xs[0], fillBaseY);
+        ctx.lineTo(xs[0], ys[0]);
+      } else {
+        ctx.moveTo(xs[0], ys[0]);
+      }
+
+      if (count === 2) {
+        ctx.lineTo(xs[1], ys[1]);
+      } else {
+        const TENSION = 0.35;
+        const scale = TENSION / 6;
+        const sEnd = Math.min(count - 1, Math.max(0, smoothEndCount - 1));
+
+        // Bass region: cubic Bezier Catmull-Rom passing directly through every real FFT bin peak
+        for (let i = 0; i < sEnd; i++) {
+          const i0 = i > 0 ? i - 1 : 0;
+          const i1 = i;
+          const i2 = i + 1;
+          const i3 = i + 2 < count ? i + 2 : count - 1;
+
+          const x0 = xs[i0];
+          const y0 = ys[i0];
+          const x1 = xs[i1];
+          const y1 = ys[i1];
+          const x2 = xs[i2];
+          const y2 = ys[i2];
+          const x3 = xs[i3];
+          const y3 = ys[i3];
+
+          let cp1x = x1 + (x2 - x0) * scale;
+          let cp1y = y1 + (y2 - y0) * scale;
+          let cp2x = x2 - (x3 - x1) * scale;
+          let cp2y = y2 - (y3 - y1) * scale;
+
+          if (cp1x < x1) cp1x = x1; else if (cp1x > x2) cp1x = x2;
+          if (cp2x < x1) cp2x = x1; else if (cp2x > x2) cp2x = x2;
+          if (cp1y < minYClamp) cp1y = minYClamp; else if (cp1y > maxYClamp) cp1y = maxYClamp;
+          if (cp2y < minYClamp) cp2y = minYClamp; else if (cp2y > maxYClamp) cp2y = maxYClamp;
+
+          ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
+        }
+
+        // Mid-high region: crisp direct lineTo through every valley & peak
+        for (let i = sEnd + 1; i < count; i++) {
+          ctx.lineTo(xs[i], ys[i]);
+        }
+      }
+
+      if (fillBaseY !== null) {
+        ctx.lineTo(xs[count - 1], fillBaseY);
+        ctx.closePath();
+      }
+      return true;
+    }
+
+    function tracePeakBandFill(ctx, xs, peakYs, mainTopYs, count, smoothEndCount, minYClamp, maxYClamp) {
+      if (!traceCatmullHybridFft(ctx, xs, peakYs, count, smoothEndCount, minYClamp, maxYClamp, null)) {
+        return false;
+      }
+      for (let i = count - 1; i >= 0; i--) {
+        ctx.lineTo(xs[i], mainTopYs[i]);
+      }
+      ctx.closePath();
+      return true;
     }
 
     function renderFFTRegion(top, regionH, freqChannels, dt, overrideSampleRate) {
@@ -2445,8 +2817,10 @@
 
       const box = getFftBounds(top, regionH);
       const binCount = freqChannels.left.length;
+      const activeFftSize = freqChannels.fftSize || binCount * 2;
+      ensureFftBinBuffers(binCount);
       const sampleRate = overrideSampleRate || AudioEngine.getSampleRate();
-      const binHz = sampleRate / FFT_SIZE;
+      const binHz = sampleRate / activeFftSize;
 
       let spec;
       if (state.channelView === 'ch1') {
@@ -2461,7 +2835,8 @@
       }
 
       if (state.peakHold) {
-        const decay = PEAK_HOLD_DECAY_DB_PER_SEC * Math.min(0.05, Math.max(0.004, dt / 1000));
+        const clampedDtSec = Math.min(Math.max(dt, 0), 0.05);
+        const decay = (PEAK_HOLD_DECAY_DB_PER_SEC / 60) * (clampedDtSec * 60);
         for (let i = 0; i < binCount; i++) {
           const v = spec[i];
           if (v > peakHoldDb[i]) {
@@ -2472,107 +2847,210 @@
         }
       }
 
-      const curvePath = new Path2D();
-      const fillPath = new Path2D();
-      const peakPath = new Path2D();
       const baseY = box.top + box.h;
+      const rightX = box.left + box.w;
+      let ptCount = 0;
+      let envCount = 0;
 
-      const numPts = Math.min(Math.max(120, Math.floor(box.w)), 720);
-      let firstX = box.left;
-      let lastX = box.left;
+      // Left anchor at FFT_MIN_FREQ (20 Hz) so the fill always starts flush at the left border
+      const exactMinIdx = FFT_MIN_FREQ / binHz;
+      let startDb;
+      let startPeakDb;
+      if (exactMinIdx <= 1) {
+        startDb = spec[1];
+        startPeakDb = peakHoldDb[1];
+      } else {
+        const i0 = Math.min(binCount - 1, Math.floor(exactMinIdx));
+        const i1 = Math.min(binCount - 1, i0 + 1);
+        const frac = exactMinIdx - i0;
+        startDb = spec[i0] * (1 - frac) + spec[i1] * frac;
+        startPeakDb = peakHoldDb[i0] * (1 - frac) + peakHoldDb[i1] * frac;
+      }
+      const startY = dbToY(startDb, box.top, box.h);
+      const startPeakY = dbToY(startPeakDb, box.top, box.h);
+      fftPtX[ptCount] = box.left;
+      fftPtY[ptCount] = startY;
+      ptCount++;
+      fftEnvX[envCount] = box.left;
+      fftEnvY[envCount] = startY;
+      fftPeakY[envCount] = startPeakY;
+      envCount++;
 
-      for (let p = 0; p <= numPts; p++) {
-        const t = p / numPts;
-        const x = box.left + t * box.w;
-        const freqStart = FFT_MIN_FREQ * Math.pow(10, t * logSpan);
-        const tNext = (p + 1) / numPts;
-        const freqEnd = FFT_MIN_FREQ * Math.pow(10, tNext * logSpan);
+      // Region 1: Bass (20 Hz – ~250 Hz, sparse bins spaced > 2.0 CSS px apart) — exact peaks via Catmull-Rom
+      let b = Math.max(1, Math.ceil(FFT_MIN_FREQ / binHz));
+      while (b < binCount && ptCount < MAX_FFT_CURVE_PTS - 4 && envCount < MAX_FFT_ENV_PTS - 2) {
+        const freq = b * binHz;
+        if (freq > FFT_MAX_FREQ) break;
+        const x = freqToX(freq, box.left, box.w);
+        const nextX = (b + 1 < binCount) ? freqToX((b + 1) * binHz, box.left, box.w) : rightX;
+        if (nextX - x <= 2.0 && freq >= 250) break;
+        if (nextX - x <= 1.2) break;
+        if (x - fftPtX[ptCount - 1] >= 0.5) {
+          const y = dbToY(spec[b], box.top, box.h);
+          const py = dbToY(peakHoldDb[b], box.top, box.h);
+          fftPtX[ptCount] = x;
+          fftPtY[ptCount] = y;
+          ptCount++;
+          fftEnvX[envCount] = x;
+          fftEnvY[envCount] = y;
+          fftPeakY[envCount] = py;
+          envCount++;
+        }
+        b++;
+      }
+      const smoothEndCount = ptCount;
+      const envSmoothEndCount = envCount;
 
-        const idxStart = Math.max(1, Math.min(binCount - 1, Math.floor(freqStart / binHz)));
-        const idxEnd = Math.max(idxStart, Math.min(binCount - 1, Math.ceil(freqEnd / binHz)));
+      // Region 2: Mid-high (~250 Hz – 20 kHz) — min-max valley-to-peak band per 1.5 CSS px column
+      const COL_PX = 1.5;
+      while (b < binCount && ptCount < MAX_FFT_CURVE_PTS - 3 && envCount < MAX_FFT_ENV_PTS - 1) {
+        const firstFreq = b * binHz;
+        if (firstFreq > FFT_MAX_FREQ) break;
+        const bucketStartX = freqToX(firstFreq, box.left, box.w);
+        const bucketEndX = bucketStartX + COL_PX;
+        let maxDb = FFT_MIN_DB;
+        let minDb = FFT_MAX_DB;
+        let maxPeakDb = FFT_MIN_DB;
+        let bucketLastX = bucketStartX;
+        let bucketBins = 0;
 
-        let db;
-        let pDb;
-        if (idxEnd > idxStart) {
-          db = FFT_MIN_DB;
-          pDb = FFT_MIN_DB;
-          for (let b = idxStart; b <= idxEnd; b++) {
-            if (spec[b] > db) db = spec[b];
-            if (peakHoldDb[b] > pDb) pDb = peakHoldDb[b];
+        while (b < binCount) {
+          const f = b * binHz;
+          if (f > FFT_MAX_FREQ) break;
+          const bx = freqToX(f, box.left, box.w);
+          if (bucketBins > 0 && bx > bucketEndX) break;
+          const v = spec[b];
+          if (v > maxDb) maxDb = v;
+          if (v < minDb) minDb = v;
+          if (peakHoldDb[b] > maxPeakDb) maxPeakDb = peakHoldDb[b];
+          bucketLastX = bx;
+          bucketBins++;
+          b++;
+        }
+
+        if (bucketBins === 0) break;
+        const peakY = dbToY(maxDb, box.top, box.h);       // minY (highest crest)
+        const valleyY = dbToY(minDb, box.top, box.h);     // maxY (deepest valley)
+        const pHoldY = dbToY(maxPeakDb, box.top, box.h);
+        const cx = Math.min(rightX, (bucketStartX + bucketLastX) * 0.5);
+
+        if (cx > fftEnvX[envCount - 1] + 0.1) {
+          fftEnvX[envCount] = cx;
+          fftEnvY[envCount] = peakY;
+          fftPeakY[envCount] = pHoldY;
+          envCount++;
+        }
+
+        if (bucketBins === 1 || Math.abs(valleyY - peakY) < 0.75) {
+          if (cx > fftPtX[ptCount - 1] + 0.1) {
+            fftPtX[ptCount] = cx;
+            fftPtY[ptCount] = peakY;
+            ptCount++;
           }
         } else {
-          const exactIdx = Math.max(1, Math.min(binCount - 1.001, freqStart / binHz));
-          const i0 = Math.floor(exactIdx);
-          const f = exactIdx - i0;
-          db = spec[i0] * (1 - f) + spec[i0 + 1] * f;
-          pDb = peakHoldDb[i0] * (1 - f) + peakHoldDb[i0 + 1] * f;
+          const xValley = Math.min(rightX - 0.25, Math.max(fftPtX[ptCount - 1] + 0.1, bucketStartX));
+          const xPeak = Math.min(rightX, Math.max(xValley + 0.25, bucketLastX));
+          fftPtX[ptCount] = xValley;
+          fftPtY[ptCount] = valleyY;
+          ptCount++;
+          fftPtX[ptCount] = xPeak;
+          fftPtY[ptCount] = peakY;
+          ptCount++;
         }
-
-        const y = dbToY(db, box.top, box.h);
-        const py = dbToY(pDb, box.top, box.h);
-
-        if (p === 0) {
-          firstX = x;
-          curvePath.moveTo(x, y);
-          fillPath.moveTo(x, baseY);
-          fillPath.lineTo(x, y);
-          peakPath.moveTo(x, py);
-        } else {
-          curvePath.lineTo(x, y);
-          fillPath.lineTo(x, y);
-          peakPath.lineTo(x, py);
-        }
-        lastX = x;
       }
 
-      fillPath.lineTo(lastX, baseY);
-      fillPath.lineTo(firstX, baseY);
-      fillPath.closePath();
+      // Right anchor flush with FFT_MAX_FREQ (20 kHz)
+      if (ptCount > 0 && fftPtX[ptCount - 1] < rightX - 0.5 && ptCount < MAX_FFT_CURVE_PTS) {
+        fftPtX[ptCount] = rightX;
+        fftPtY[ptCount] = fftPtY[ptCount - 1];
+        ptCount++;
+      }
+      if (envCount > 0 && fftEnvX[envCount - 1] < rightX - 0.5 && envCount < MAX_FFT_ENV_PTS) {
+        fftEnvX[envCount] = rightX;
+        fftEnvY[envCount] = fftEnvY[envCount - 1];
+        fftPeakY[envCount] = fftPeakY[envCount - 1];
+        envCount++;
+      }
 
       const inten = state.intensity / 100;
 
-      pCtx.save();
-      pCtx.beginPath();
-      pCtx.rect(box.left, box.top, box.w, box.h);
-      pCtx.clip();
+      // A) Phosphor fills clipped tightly to the plot box (shadowBlur = 0, source-over)
+      mainCtx.save();
+      mainCtx.beginPath();
+      mainCtx.rect(box.left, box.top, box.w, box.h);
+      mainCtx.clip();
+      mainCtx.shadowBlur = 0;
+      mainCtx.globalCompositeOperation = 'source-over';
 
-      const grad = pCtx.createLinearGradient(0, box.top, 0, baseY);
-      grad.addColorStop(0, `rgba(45, 255, 87, ${(0.18 + inten * 0.14).toFixed(3)})`);
-      grad.addColorStop(1, 'rgba(2, 18, 7, 0.03)');
-      pCtx.shadowBlur = 0;
-      pCtx.globalAlpha = 1;
-      pCtx.fillStyle = grad;
-      pCtx.fill(fillPath);
-
-      pCtx.lineJoin = 'round';
-      pCtx.lineCap = 'round';
-
-      pCtx.strokeStyle = '#2dff57';
-      pCtx.globalAlpha = 0.30 + inten * 0.62;
-      pCtx.lineWidth = 2.0 + inten * 2.0;
-      pCtx.shadowColor = '#2dff57';
-      pCtx.shadowBlur = 5 + inten * 16;
-      pCtx.stroke(curvePath);
-
-      pCtx.strokeStyle = '#d8ffe0';
-      pCtx.globalAlpha = 0.55 + inten * 0.42;
-      pCtx.lineWidth = 1.0 + inten * 0.7;
-      pCtx.shadowColor = '#7dff98';
-      pCtx.shadowBlur = 2 + inten * 5;
-      pCtx.stroke(curvePath);
-
-      if (state.peakHold) {
-        pCtx.strokeStyle = '#b8ffd0';
-        pCtx.globalAlpha = 0.58 + inten * 0.35;
-        pCtx.lineWidth = 1.0;
-        pCtx.shadowColor = '#5dff88';
-        pCtx.shadowBlur = 3;
-        pCtx.stroke(peakPath);
+      const gradKey = `${box.top}|${baseY}|${state.displayMode}`;
+      if (gradKey !== cachedFftGradKey || !cachedFftGrad) {
+        cachedFftGrad = mainCtx.createLinearGradient(0, box.top, 0, baseY);
+        cachedFftGrad.addColorStop(0, 'rgba(40, 255, 90, 0.32)');
+        cachedFftGrad.addColorStop(0.45, 'rgba(18, 145, 55, 0.14)');
+        cachedFftGrad.addColorStop(1, 'rgba(4, 15, 8, 0.0)');
+        cachedFftGradKey = gradKey;
       }
 
-      pCtx.restore();
-      pCtx.shadowBlur = 0;
-      pCtx.globalAlpha = 1;
+      if (traceCatmullHybridFft(mainCtx, fftPtX, fftPtY, ptCount, smoothEndCount, box.top, baseY, baseY)) {
+        mainCtx.globalAlpha = 0.65 + inten * 0.35;
+        mainCtx.fillStyle = cachedFftGrad;
+        mainCtx.fill();
+      }
+
+      if (state.peakHold && tracePeakBandFill(mainCtx, fftEnvX, fftPeakY, fftEnvY, envCount, envSmoothEndCount, box.top, baseY)) {
+        mainCtx.globalAlpha = 1;
+        mainCtx.fillStyle = 'rgba(45, 255, 95, 0.12)';
+        mainCtx.fill();
+      }
+      mainCtx.restore();
+
+      // B) 3-pass P31 neon glow strokes & Peak Hold clipped to the full FFT region so shadowBlur isn't sliced off
+      mainCtx.save();
+      mainCtx.beginPath();
+      mainCtx.rect(0, top, width, regionH);
+      mainCtx.clip();
+      mainCtx.globalCompositeOperation = 'source-over';
+      mainCtx.globalAlpha = 1;
+
+      if (traceCatmullHybridFft(mainCtx, fftPtX, fftPtY, ptCount, smoothEndCount, box.top, baseY, null)) {
+        mainCtx.lineJoin = 'bevel';
+        mainCtx.lineCap = 'round';
+
+        // 1) Wide outer halo
+        mainCtx.shadowColor = '#1aff4d';
+        mainCtx.shadowBlur = Math.round(20 * inten);
+        mainCtx.lineWidth = 4.2;
+        mainCtx.strokeStyle = 'rgba(38, 255, 92, 0.35)';
+        mainCtx.stroke();
+
+        // 2) Main phosphor beam
+        mainCtx.shadowColor = '#28ff5c';
+        mainCtx.shadowBlur = Math.round(10 * inten);
+        mainCtx.lineWidth = 2.0;
+        mainCtx.strokeStyle = 'rgba(72, 255, 118, 0.95)';
+        mainCtx.stroke();
+
+        // 3) Bright crisp core
+        mainCtx.shadowBlur = 0;
+        mainCtx.lineWidth = 0.9;
+        mainCtx.strokeStyle = 'rgba(225, 255, 232, 0.92)';
+        mainCtx.stroke();
+      }
+
+      if (state.peakHold && traceCatmullHybridFft(mainCtx, fftEnvX, fftPeakY, envCount, envSmoothEndCount, box.top, baseY, null)) {
+        mainCtx.lineJoin = 'round';
+        mainCtx.lineCap = 'round';
+        mainCtx.shadowColor = 'rgba(70, 255, 120, 0.85)';
+        mainCtx.shadowBlur = 7;
+        mainCtx.lineWidth = 1.3;
+        mainCtx.strokeStyle = 'rgba(145, 255, 175, 0.78)';
+        mainCtx.stroke();
+      }
+
+      mainCtx.restore();
+      mainCtx.globalCompositeOperation = 'source-over';
+      mainCtx.shadowBlur = 0;
+      mainCtx.globalAlpha = 1;
     }
 
     function measurePeak(data) {
@@ -2593,23 +3071,30 @@
         drawOverlay(now);
       }
 
-      // Phosphor persistence fade — NO clearRect!
+      // Region-scoped fade/clear: NEVER apply persistence fade to FFT regions!
       const t = state.persistence / 100;
-      const baseAlpha = 0.045 + Math.pow(1 - t, 1.8) * 0.505;
-      const clampedDt = Math.min(Math.max(dt, 4), 50);
-      const frameAlpha = 1 - Math.pow(1 - baseAlpha, clampedDt / 16.667);
+      const baseFadeAlphaAt60Hz = 0.045 + Math.pow(1 - t, 1.8) * 0.505;
+      const dtSec = Math.min(Math.max(dt, 0), 0.05);
+      const effectiveFadeAlpha = 1 - Math.pow(1 - baseFadeAlphaAt60Hz, dtSec * 60);
+      const splitY = state.displayMode === 'split' ? Math.floor(height * 0.5) : height;
 
-      pCtx.globalCompositeOperation = 'source-over';
-      pCtx.shadowBlur = 0;
-      pCtx.globalAlpha = 1;
-      pCtx.fillStyle = `rgba(2, 12, 5, ${frameAlpha.toFixed(4)})`;
-      pCtx.fillRect(0, 0, width, height);
+      if (state.displayMode === 'fft') {
+        fadeAccum = 0;
+        clearMainRegion(0, height);
+      } else if (state.displayMode === 'split') {
+        fadeAccum = applyPersistenceFade(effectiveFadeAlpha, fadeAccum, 0, splitY);
+        clearMainRegion(splitY, height - splitY);
+      } else {
+        fadeAccum = applyPersistenceFade(effectiveFadeAlpha, fadeAccum, 0, height);
+      }
 
       if (!state.powered || !timeChannels) {
+        state.signalHoldFrames = 0;
+        state.clipHoldFrames = 0;
         if (state.signalActive || state.clipActive) {
           state.signalActive = false;
           state.clipActive = false;
-          updateMeterLEDs();
+          updateMeterLEDs(false, now);
         }
         updateTunerDisplay(now, null);
         return;
@@ -2628,16 +3113,25 @@
       const rawPeaks = AudioEngine.readPreGainPeaks();
       const rawPeak = Math.max(rawPeaks.left, rawPeaks.right);
 
-      if (activePeak > SIGNAL_THRESHOLD) state.signalHoldUntil = now + 160;
-      if (rawPeak >= CLIP_THRESHOLD) state.clipHoldUntil = now + 280;
+      const dt60 = dtSec * 60;
+      if (activePeak > SIGNAL_THRESHOLD) {
+        state.signalHoldFrames = 0.16 * 60;
+      } else {
+        state.signalHoldFrames = Math.max(0, state.signalHoldFrames - dt60);
+      }
+      if (rawPeak >= CLIP_THRESHOLD) {
+        state.clipHoldFrames = 0.28 * 60;
+      } else {
+        state.clipHoldFrames = Math.max(0, state.clipHoldFrames - dt60);
+      }
 
-      const nextSignal = now < state.signalHoldUntil;
-      const nextClip = now < state.clipHoldUntil;
+      const nextSignal = state.signalHoldFrames > 0;
+      const nextClip = state.clipHoldFrames > 0;
       if (nextSignal !== state.signalActive || nextClip !== state.clipActive) {
         state.signalActive = nextSignal;
         state.clipActive = nextClip;
-        updateMeterLEDs();
       }
+      updateMeterLEDs(false, now);
 
       // Continuously record 1 ms (min, max) peak-detect pairs synced to exact audioCtx.currentTime
       RollBuffer.push(AudioEngine.getCurrentTime(), AudioEngine.getSampleRate(), timeChannels.left, timeChannels.right);
@@ -2650,36 +3144,38 @@
         if (rollActive) {
           renderRollRegion(0, height, RollBuffer.getSnapshot());
         } else {
-          renderYTRegion(0, height, timeChannels, trigPeak);
+          renderYTRegion(0, height, timeChannels, trigPeak, undefined, undefined, now);
         }
       } else if (state.displayMode === 'xy') {
         renderXY(timeChannels);
       } else if (state.displayMode === 'fft') {
         renderFFTRegion(0, height, freqChannels, dt);
       } else {
-        const splitY = Math.floor(height * 0.5);
         if (rollActive) {
           renderRollRegion(0, splitY, RollBuffer.getSnapshot());
         } else {
-          renderYTRegion(0, splitY, timeChannels, trigPeak);
+          renderYTRegion(0, splitY, timeChannels, trigPeak, undefined, undefined, now);
         }
         renderFFTRegion(splitY, height - splitY, freqChannels, dt);
       }
 
       pushHistoryFrame(dt, timeChannels, freqChannels);
+      mainCtx.globalCompositeOperation = 'source-over';
+      mainCtx.shadowBlur = 0;
+      mainCtx.globalAlpha = 1;
     }
 
     function exportSnapshotDataUrl() {
       const snap = document.createElement('canvas');
-      snap.width = pCanvas.width;
-      snap.height = pCanvas.height;
+      snap.width = mainCanvas.width;
+      snap.height = mainCanvas.height;
       const sCtx = snap.getContext('2d');
 
-      // Base CRT glass background + phosphor trace + graticule overlay
-      sCtx.fillStyle = PHOSPHOR_BG_SOLID;
+      // Composite opaque signal canvas + transparent graticule glass layer
+      sCtx.fillStyle = CANVAS_BG_HEX;
       sCtx.fillRect(0, 0, snap.width, snap.height);
-      sCtx.drawImage(pCanvas, 0, 0);
-      sCtx.drawImage(oCanvas, 0, 0);
+      sCtx.drawImage(mainCanvas, 0, 0);
+      sCtx.drawImage(graticuleCanvas, 0, 0);
 
       // Subtle scanlines
       sCtx.fillStyle = 'rgba(0, 0, 0, 0.16)';
@@ -2752,8 +3248,10 @@
           renderRollRegion(0, splitY, frozenRoll);
           if (frozenHistory && frozenHistory.length > 0) {
             const latest = frozenHistory[frozenHistory.length - 1];
+            ensureFftBinBuffers(latest.peakHold.length);
             peakHoldDb.set(latest.peakHold);
-            renderFFTRegion(splitY, height - splitY, { left: latest.freqL, right: latest.freqR }, 0, latest.sampleRate);
+            clearMainRegion(splitY, height - splitY);
+            renderFFTRegion(splitY, height - splitY, { left: latest.freqL, right: latest.freqR, fftSize: latest.fftSize }, 0, latest.sampleRate);
           }
         }
         return;
@@ -2764,27 +3262,30 @@
       clearPhosphor();
       drawOverlay(performance.now());
 
-      const t = state.persistence / 100;
-      const baseAlpha = 0.045 + Math.pow(1 - t, 1.8) * 0.505;
+      if (state.displayMode === 'fft') {
+        const latest = frozenHistory[frozenHistory.length - 1];
+        ensureFftBinBuffers(latest.peakHold.length);
+        peakHoldDb.set(latest.peakHold);
+        renderFFTRegion(0, height, { left: latest.freqL, right: latest.freqR, fftSize: latest.fftSize }, 0, latest.sampleRate);
+        return;
+      }
 
-      // Replay the captured 12-frame phosphor history chronologically with exact persistence decay
+      const t = state.persistence / 100;
+      const baseFadeAlphaAt60Hz = 0.045 + Math.pow(1 - t, 1.8) * 0.505;
+      const splitY = state.displayMode === 'split' ? Math.floor(height * 0.5) : height;
+      let replayFadeAccum = 0;
+
+      // Replay the captured 12-frame phosphor history ONLY for Y-T / X-Y (zero FFT ghosting)
       for (let idx = 0; idx < frozenHistory.length; idx++) {
         const f = frozenHistory[idx];
 
         if (idx > 0) {
-          const clampedDt = Math.min(Math.max(f.dt, 4), 50);
-          const frameAlpha = 1 - Math.pow(1 - baseAlpha, clampedDt / 16.667);
-          pCtx.globalCompositeOperation = 'source-over';
-          pCtx.shadowBlur = 0;
-          pCtx.globalAlpha = 1;
-          pCtx.fillStyle = `rgba(2, 12, 5, ${frameAlpha.toFixed(4)})`;
-          pCtx.fillRect(0, 0, width, height);
+          const clampedDtSec = Math.min(Math.max(f.dt, 0), 0.05);
+          const effectiveFadeAlpha = 1 - Math.pow(1 - baseFadeAlphaAt60Hz, clampedDtSec * 60);
+          replayFadeAccum = applyPersistenceFade(effectiveFadeAlpha, replayFadeAccum, 0, splitY);
         }
 
-        peakHoldDb.set(f.peakHold);
-
         const timeCh = { left: f.timeL, right: f.timeR };
-        const freqCh = { left: f.freqL, right: f.freqR };
         const trigObj = { triggered: f.triggered, offset: f.triggerOffset };
         const peakL = measurePeak(f.timeL);
         const peakR = measurePeak(f.timeR);
@@ -2794,13 +3295,17 @@
           renderYTRegion(0, height, timeCh, trigPeak, trigObj, f.sampleRate);
         } else if (state.displayMode === 'xy') {
           renderXY(timeCh);
-        } else if (state.displayMode === 'fft') {
-          renderFFTRegion(0, height, freqCh, 0, f.sampleRate);
         } else {
-          const splitY = Math.floor(height * 0.5);
           renderYTRegion(0, splitY, timeCh, trigPeak, trigObj, f.sampleRate);
-          renderFFTRegion(splitY, height - splitY, freqCh, 0, f.sampleRate);
         }
+      }
+
+      if (state.displayMode === 'split') {
+        const latest = frozenHistory[frozenHistory.length - 1];
+        ensureFftBinBuffers(latest.peakHold.length);
+        peakHoldDb.set(latest.peakHold);
+        clearMainRegion(splitY, height - splitY);
+        renderFFTRegion(splitY, height - splitY, { left: latest.freqL, right: latest.freqR, fftSize: latest.fftSize }, 0, latest.sampleRate);
       }
     }
 
@@ -2920,25 +3425,60 @@
     dom.valFileVol.textContent = `%${Math.round(state.fileVolume * 100)}`;
   }
 
-  function updateMeterLEDs() {
-    dom.ledSignal.classList.toggle('on-green', state.powered && state.signalActive);
-    dom.ledClip.classList.toggle('on-red', state.powered && state.clipActive);
+  let lastLedDomUpdate = 0;
+  let lastDomSignalOn = null;
+  let lastDomClipOn = null;
+  let lastTrigDomUpdate = 0;
+  let lastDomTriggerKey = '';
+
+  function updateMeterLEDs(force = false, now = performance.now()) {
+    const sigOn = Boolean(state.powered && state.signalActive);
+    const clipOn = Boolean(state.powered && state.clipActive);
+    if (sigOn === lastDomSignalOn && clipOn === lastDomClipOn) return;
+    if (!force && (now - lastLedDomUpdate) < DOM_TELEMETRY_INTERVAL_MS) return;
+    lastLedDomUpdate = now;
+    if (sigOn !== lastDomSignalOn) {
+      dom.ledSignal.classList.toggle('on-green', sigOn);
+      lastDomSignalOn = sigOn;
+    }
+    if (clipOn !== lastDomClipOn) {
+      dom.ledClip.classList.toggle('on-red', clipOn);
+      lastDomClipOn = clipOn;
+    }
   }
 
-  function updateTriggerIndicators() {
+  function updateTriggerIndicators(force = false, now = performance.now()) {
+    let key;
+    if (!state.powered) {
+      key = 'standby';
+    } else if (isRollModeActive()) {
+      key = 'roll';
+    } else if (state.displayMode === 'xy' || state.displayMode === 'fft') {
+      key = 'disabled';
+    } else if (state.triggered) {
+      key = 'locked';
+    } else {
+      key = 'auto';
+    }
+
+    if (key === lastDomTriggerKey) return;
+    if (!force && (now - lastTrigDomUpdate) < DOM_TELEMETRY_INTERVAL_MS) return;
+    lastTrigDomUpdate = now;
+    lastDomTriggerKey = key;
+
     const badge = dom.triggerBadge;
     const led = dom.ledTrigger;
 
     badge.classList.remove('standby', 'locked', 'auto');
     led.classList.remove('on-green', 'on-amber');
 
-    if (!state.powered || state.displayMode === 'xy' || state.displayMode === 'fft' || isRollModeActive()) {
-      badge.textContent = !state.powered ? 'BEKLEME' : isRollModeActive() ? 'ROLL' : 'DEVRE DIŞI';
+    if (key === 'standby' || key === 'roll' || key === 'disabled') {
+      badge.textContent = key === 'standby' ? 'BEKLEME' : key === 'roll' ? 'ROLL' : 'DEVRE DIŞI';
       badge.classList.add('standby');
       return;
     }
 
-    if (state.triggered) {
+    if (key === 'locked') {
       badge.textContent = 'KİLİTLİ ↗';
       badge.classList.add('locked');
       led.classList.add('on-green');
@@ -3063,6 +3603,12 @@
       btn.classList.toggle('active', Math.abs(state.frequency - presetHz) < 0.05);
     });
     dom.valGain.textContent = gainText;
+    dom.gainPresetButtons.forEach((btn) => {
+      const presetGain = Number(btn.dataset.gain);
+      const isMatch = presetGain > 0 && Math.abs(state.inputGain - presetGain) / presetGain < 0.025;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-pressed', String(isMatch));
+    });
     dom.valFftSmooth.textContent = state.fftSmoothing.toFixed(2);
     dom.valFreq.textContent = state.stereoTest
       ? (state.stereoRatio === 'cube' ? '3B Küp (Vektör)' : `${freqText} (${state.stereoRatio})`)
@@ -3090,6 +3636,10 @@
     dom.telRate.textContent = AudioEngine.isInitialized()
       ? `${(AudioEngine.getSampleRate() / 1000).toFixed(1)} kHz`
       : '-- kHz';
+    const baseLat = AudioEngine.getBaseLatencyMs();
+    dom.telRate.title = baseLat !== null
+      ? `Örnekleme Hızı: ${AudioEngine.getSampleRate()} Hz • baseLatency: ${baseLat.toFixed(1)} ms`
+      : '';
 
     // CRT bezel & corner HUD
     dom.crtHud.classList.toggle('compact-bottom', isFftActive);
@@ -3134,8 +3684,8 @@
 
     updateFilePlayerUI();
     updateAlertUI();
-    updateMeterLEDs();
-    updateTriggerIndicators();
+    updateMeterLEDs(true);
+    updateTriggerIndicators(true);
   }
 
   /* ============================================================
@@ -3173,7 +3723,7 @@
   }
 
   async function handleDisplayEndedExternally() {
-    state.source = 'oscillator';
+    state.powered = false;
     state.audioMonitor = false;
     state.triggered = false;
     state.signalActive = false;
@@ -3181,16 +3731,8 @@
     CRTRenderer.resetPeakHold();
     CRTRenderer.resetHistory();
     RollBuffer.reset();
-    setAlert('info', 'Ekran/sekme paylaşımı durduruldu. Test Osilatörü moduna geçildi.');
-
-    if (state.powered) {
-      try {
-        await AudioEngine.startOscillator();
-      } catch (err) {
-        state.powered = false;
-        console.error('Osilatöre dönüş hatası:', err);
-      }
-    }
+    await AudioEngine.stop();
+    setAlert('info', 'Ekran/sekme paylaşımı durduruldu.');
     updateUI();
   }
 
@@ -3542,6 +4084,17 @@
       updateUI();
     });
 
+    dom.gainPresetButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gain = Number(btn.dataset.gain);
+        if (!Number.isFinite(gain) || gain < 0.1 || gain > 10) return;
+        state.inputGain = gain;
+        dom.ctrlGain.value = String(gainToSlider(gain));
+        AudioEngine.setInputGain(gain);
+        updateUI();
+      });
+    });
+
     // FFT controls
     dom.togglePeakHold.addEventListener('change', (e) => {
       state.peakHold = Boolean(e.target.checked);
@@ -3713,7 +4266,9 @@
     });
 
     if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
-      navigator.mediaDevices.addEventListener('devicechange', refreshMicDevices);
+      navigator.mediaDevices.addEventListener('devicechange', () => {
+        refreshMicDevices();
+      });
     }
 
     if (typeof ResizeObserver !== 'undefined') {
@@ -3726,11 +4281,13 @@
   /* ============================================================
      13. Main Animation Loop & Bootstrap
      ============================================================ */
-  let lastTimestamp = performance.now();
+  let lastFrameTime = null;
 
   function tick(now) {
-    const dt = now - lastTimestamp;
-    lastTimestamp = now;
+    const dt = lastFrameTime === null
+      ? (1 / 60)
+      : Math.min(Math.max((now - lastFrameTime) / 1000, 0), 0.05);
+    lastFrameTime = now;
 
     if (!state.hold) {
       const timeChannels = state.powered ? AudioEngine.readTimeChannels() : null;
@@ -3745,10 +4302,7 @@
     bindEvents();
     CRTRenderer.resize();
     updateUI();
-    requestAnimationFrame((now) => {
-      lastTimestamp = now;
-      tick(now);
-    });
+    requestAnimationFrame(tick);
   }
 
   init();

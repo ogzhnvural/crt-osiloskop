@@ -17,12 +17,13 @@
 
     <!-- Top Instrument Bar -->
     <header class="top-bar">
-      <div class="brand-group">
-        <div class="brand-badge">TEK-WEB 465</div>
-        <div class="brand-subtitle">CRT OSİLOSKOP</div>
-      </div>
+      <div class="top-bar-drag">
+        <div class="brand-group">
+          <div class="brand-badge">TEK-WEB 465</div>
+          <div class="brand-subtitle">CRT OSİLOSKOP</div>
+        </div>
 
-      <div class="telemetry-strip" aria-label="Canlı Ölçüm Özeti">
+        <div class="telemetry-strip" aria-label="Canlı Ölçüm Özeti">
         <div class="telemetry-item">
           <span class="telemetry-label">KAYNAK</span>
           <span class="telemetry-value" id="tel-source">OSİLATÖR</span>
@@ -56,47 +57,50 @@
           <span class="telemetry-value" id="tel-rate">-- kHz</span>
         </div>
       </div>
-
-      <div class="lab-tools" role="group" aria-label="Laboratuvar Araçları">
-        <button type="button" id="btn-hold" class="btn-lab" title="Ekranı Dondur [Space]" aria-pressed="false">
-          <span class="btn-lab-dot" aria-hidden="true"></span>
-          <span>HOLD</span>
-        </button>
-        <button type="button" id="btn-snapshot" class="btn-lab" title="CRT Ekranını PNG Kaydet">
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M2 5h2.5l1.2-2h4.6l1.2 2H14v8H2z" />
-            <circle cx="8" cy="9" r="2.4" />
-          </svg>
-          <span>PNG</span>
-        </button>
-        <button type="button" id="btn-pure-crt" class="btn-lab" title="Saf CRT / Tam Ekran Modu [F]" aria-pressed="false">
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />
-          </svg>
-          <span>TAM</span>
-        </button>
       </div>
 
-      <div class="status-leds" aria-label="Durum Göstergeleri">
-        <div class="led-group">
-          <span class="led" id="led-power" aria-hidden="true"></span>
-          <span class="led-label">GÜÇ</span>
+      <div class="top-bar-right">
+        <div class="lab-tools" role="group" aria-label="Laboratuvar Araçları">
+          <button type="button" id="btn-hold" class="btn-lab" title="Ekranı Dondur [Space]" aria-pressed="false">
+            <span class="btn-lab-dot" aria-hidden="true"></span>
+            <span>HOLD</span>
+          </button>
+          <button type="button" id="btn-snapshot" class="btn-lab" title="CRT Ekranını PNG Kaydet">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2 5h2.5l1.2-2h4.6l1.2 2H14v8H2z" />
+              <circle cx="8" cy="9" r="2.4" />
+            </svg>
+            <span>PNG</span>
+          </button>
+          <button type="button" id="btn-pure-crt" class="btn-lab" title="Saf CRT / Tam Ekran Modu [F]" aria-pressed="false">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />
+            </svg>
+            <span>TAM</span>
+          </button>
         </div>
-        <div class="led-group">
-          <span class="led" id="led-signal" aria-hidden="true"></span>
-          <span class="led-label">SIG</span>
-        </div>
-        <div class="led-group">
-          <span class="led" id="led-clip" aria-hidden="true"></span>
-          <span class="led-label">CLIP</span>
-        </div>
-        <div class="led-group">
-          <span class="led" id="led-trigger" aria-hidden="true"></span>
-          <span class="led-label">TRIG</span>
-        </div>
-        <div class="led-group">
-          <span class="led" id="led-audio" aria-hidden="true"></span>
-          <span class="led-label">SES</span>
+
+        <div class="status-leds" aria-label="Durum Göstergeleri">
+          <div class="led-group">
+            <span class="led" id="led-power" aria-hidden="true"></span>
+            <span class="led-label">GÜÇ</span>
+          </div>
+          <div class="led-group">
+            <span class="led" id="led-signal" aria-hidden="true"></span>
+            <span class="led-label">SIG</span>
+          </div>
+          <div class="led-group">
+            <span class="led" id="led-clip" aria-hidden="true"></span>
+            <span class="led-label">CLIP</span>
+          </div>
+          <div class="led-group">
+            <span class="led" id="led-trigger" aria-hidden="true"></span>
+            <span class="led-label">TRIG</span>
+          </div>
+          <div class="led-group">
+            <span class="led" id="led-audio" aria-hidden="true"></span>
+            <span class="led-label">SES</span>
+          </div>
         </div>
       </div>
     </header>
@@ -344,6 +348,12 @@
             </div>
             <input type="range" id="ctrl-gain" min="0" max="100" step="1" value="50">
             <div class="range-scale"><span>0.1x</span><span>1.0x</span><span>10x</span></div>
+            <div class="gain-presets" role="group" aria-label="Hızlı kazanç ön ayarları">
+              <button type="button" class="btn-preset btn-gain-preset active" data-gain="1" aria-pressed="true">1x</button>
+              <button type="button" class="btn-preset btn-gain-preset" data-gain="2" aria-pressed="false">2x</button>
+              <button type="button" class="btn-preset btn-gain-preset" data-gain="4" aria-pressed="false">4x</button>
+              <button type="button" class="btn-preset btn-gain-preset" data-gain="8" aria-pressed="false">8x</button>
+            </div>
           </div>
         </section>
 
